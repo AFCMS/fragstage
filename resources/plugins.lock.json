@@ -1,0 +1,23 @@
+{
+  "platform": "linux-x64",
+  "archives": [
+    {
+      "file": "metamod.tar.gz",
+      "versions": { "Metamod:Source": "2.0.0-git1494" },
+      "url": "https://github.com/alliedmodders/metamod-source/releases/download/2.0.0.1494/mmsource-2.0.0-git1494-linux.tar.gz",
+      "sha256": "5f9bd83abd8a3188e048c1c6ff6c4e8fee50ec2e982f6dd277262c3e8c5b7881"
+    },
+    {
+      "file": "counterstrikesharp.zip",
+      "versions": { "CounterStrikeSharp": "1.0.381" },
+      "url": "https://github.com/roflmuffin/CounterStrikeSharp/releases/download/v1.0.381/counterstrikesharp-with-runtime-linux-1.0.381.zip",
+      "sha256": "3de07c58ebc152dc4121e45c6cd58622566df2146ae6ccf134f6b44aa339782a"
+    },
+    {
+      "file": "matchzy-standalone.zip",
+      "versions": { "MatchZy": "0.9.3" },
+      "url": "https://github.com/shobhit-pathak/MatchZy/releases/download/0.9.3/MatchZy-0.9.3.zip",
+      "sha256": "f5b7d59097f87e5136f37cbf22fb0aff9c6f72067b2ceef532cbd972cd5c60a3"
+    }
+  ]
+}
