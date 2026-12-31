@@ -45,6 +45,7 @@ interface SelectFieldProps<Value extends string | number> {
   options: { value: Value; label: string; disabled?: boolean }[];
   onChange: (value: Value) => void;
   placeholder?: string;
+  disabled?: boolean;
 }
 
 export function SelectField<Value extends string | number>({
@@ -54,6 +55,7 @@ export function SelectField<Value extends string | number>({
   options,
   onChange,
   placeholder = "Select an option",
+  disabled = false,
 }: SelectFieldProps<Value>) {
   return (
     <div className="fs-field">
@@ -61,7 +63,7 @@ export function SelectField<Value extends string | number>({
         name={name}
         value={value}
         items={options}
-        disabled={!options.length}
+        disabled={disabled || !options.length}
         onValueChange={(next) => {
           if (next !== null) onChange(next);
         }}

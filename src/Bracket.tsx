@@ -336,7 +336,7 @@ function BracketBoard({
 }
 
 function TournamentBracketView({ tournament }: { tournament: Tournament }) {
-  const { bracket, failed, setBracket } = useBracket(tournament.id);
+  const { bracket, failed, setBracket } = useBracket(tournament.id, true);
   if (failed) return <p role="alert">Could not load the bracket.</p>;
   if (bracket === undefined) return <output>Loading bracket…</output>;
   return bracket ? (

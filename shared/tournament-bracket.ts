@@ -16,6 +16,12 @@ export const bracketResultSchema = z.strictObject({
 
 export type GenerateBracket = z.infer<typeof generateBracketSchema>;
 export type BracketResult = z.infer<typeof bracketResultSchema>;
+
+export function isSeriesScore(scores: BracketResult["scores"], bestOf: number) {
+  const target = Math.floor(bestOf / 2) + 1;
+  return Math.max(...scores) === target && Math.min(...scores) < target;
+}
+
 type Entrant = Tournament["participants"][number];
 
 export interface BracketMatch {

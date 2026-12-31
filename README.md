@@ -3,8 +3,8 @@
 A self-hosted web app and native CS2 server setup for small tournaments.
 Register participants and shared Steam accounts in a saved tournament roster,
 then generate a single-elimination bracket and start each CS2 match from the
-match editor. Bracket scores are entered manually; live OBS integration is
-not implemented yet.
+match editor. MatchZy can fill in bracket scores automatically; live OBS
+integration is not implemented yet.
 
 ## Provision CS2
 
@@ -93,12 +93,19 @@ For production, run `pnpm build` then `pnpm start`. Hono listens on
    the highest seeds as needed. Generation saves the seeds and series format
    in SQLite; later roster changes don't alter the draw.
 4. On a ready bracket pairing, use **Configure match** to prefill the
-   one-player-per-side lineup and series. Choose the actual Steam account
-   each player will use. An account can represent different participants
-   in different matches, but cannot occupy both slots in one match.
-5. After the match, return to **Bracket → Record score** and enter maps won
-   by each player. The winner advances automatically. You can correct
-   a result until a later result depends on it. MatchZy scores are not imported.
+   one-player-per-side lineup and series. For the first pairing, choose the
+   Steam account signed in at each station. The match editor reuses those
+   account selections for the next pairings in the same browser tab. Check
+   which participant is at each station before loading the match.
+5. Click **Start CS2** for the first pairing and connect the stations once.
+   When a series finishes, Fragstage records the maps won from MatchZy's
+   result and advances the winner. Open the next pairing, choose its maps
+   and click **Load next match** to use the same server. Players can stay
+   connected; a map change gives them the normal CS2 loading screen.
+6. If no result arrives, or a match is canceled, use **Record score**
+   in the bracket when there is a result to record. You can correct
+   a score until a later result depends on it. An automatic score never
+   replaces a result already recorded by the organizer.
 
 Choose the build, game mode, maps and starting sides as before. Manual
 entry is still available in the [match editor](http://127.0.0.1:3000/match)
@@ -106,12 +113,16 @@ for standalone matches. **Save match JSON** downloads
 that match only, not the whole tournament roster, and **Load match JSON**
 restores it without starting the server.
 
-**Start CS2** launches the selected installation on the first map and passes
-the configuration to MatchZy. Once the editor says **Match ready**, follow the
-displayed connection instructions, then type `.ready` in CS2 chat. **Stop CS2** stops
-the match process started by this Hono instance; closing Hono also requests
-shutdown. Edit or load another configuration and stop the current match before
-starting it.
+MatchZy uses SteamID64 and the configured starting sides to enforce team
+assignments. Selecting the wrong team in CS2 is blocked; players already on
+a team are moved to their assigned side when a match loads on the current map.
+Once the players are at their stations and have joined their sides, each
+types `.ready` in chat. Readiness resets for each new match.
+
+**Load next match** is available after MatchZy clears the previous series and
+requires the same installation and game mode. **Stop CS2** is for ending the
+session, abandoning a match, or changing the build or game mode. Closing Hono
+also stops the server.
 
 ### Let a computer on your LAN join
 

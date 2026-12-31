@@ -4,7 +4,11 @@ import { validator } from "hono/validator";
 import { z } from "zod";
 
 import type { BracketResult, GenerateBracket } from "../shared/tournament-bracket.ts";
-import { bracketResultSchema, generateBracketSchema } from "../shared/tournament-bracket.ts";
+import {
+  bracketResultSchema,
+  generateBracketSchema,
+  isSeriesScore,
+} from "../shared/tournament-bracket.ts";
 import type { RosterDraft } from "../shared/tournament-roster.ts";
 import { rosterSchema } from "../shared/tournament-roster.ts";
 import { bracketView, makeBracket, recordBracketResult } from "./bracket-engine.ts";
@@ -130,7 +134,7 @@ export function createTournamentRoutes(store: ReturnType<typeof createTournament
         if (!match.canRecord)
           return c.json({ error: "This match is not ready or its result is locked." }, 409);
         const target = Math.floor(bracket.bestOf / 2) + 1;
-        if (Math.max(...scores) !== target || Math.min(...scores) >= target)
+        if (!isSeriesScore(scores, bracket.bestOf))
           return c.json(
             { error: `Enter a series result with one player reaching ${target} map wins.` },
             400,

@@ -4,8 +4,10 @@ import { join } from "node:path";
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
+import type { TournamentBracket } from "../shared/tournament-bracket.ts";
 import { createApp } from "./app.ts";
-import { createCs2Session } from "./cs2-session.ts";
+import { createCs2Session, matchZyEventsPath, matchZyTokenHeader } from "./cs2-session.ts";
+import { createTournamentStore } from "./tournament-store.ts";
 
 const origin = "http://localhost:5173";
 const route = "/api/cs2/session";
@@ -25,6 +27,7 @@ describe("CS2 match editor API", () => {
   let game: string;
   let app: ReturnType<typeof createApp>;
   let session: ReturnType<typeof createCs2Session>;
+  let store: ReturnType<typeof createTournamentStore>;
 
   beforeEach(async () => {
     vi.stubEnv("FRAGSTAGE_CS2_BIND", "127.0.0.1");
@@ -33,6 +36,7 @@ describe("CS2 match editor API", () => {
     game = join(directory, buildId, "game");
     await mkdir(join(game, "csgo/maps"), { recursive: true });
     await writeFile(join(game, "csgo/maps/de_inferno.vpk"), "");
+    await writeFile(join(game, "csgo/maps/de_nuke.vpk"), "");
     await writeFile(
       join(directory, buildId, ".fragstage-install.json"),
       JSON.stringify({
@@ -47,11 +51,15 @@ describe("CS2 match editor API", () => {
       [
         "#!/bin/sh",
         'printf "%s\\n" "$@" > arguments.txt',
+        'printf "%s\\n" "$$" >> launches.txt',
         "printf \"Network socket 'server' opened on port 27015\\n\"",
         "while read -r command path; do",
         '  case "$command" in',
         "    status) printf 'Server:  Running [%s:27015]\\n' \"$FRAGSTAGE_CS2_BIND\" ;;",
-        '    matchzy_loadmatch) cp "csgo/$path" received.json; printf "[LoadMatchFromJSON] Success with matchid: 21!\\n" ;;',
+        '    get5_status) if [ -f series-ended ]; then printf \'{"plugin_version":"0.15.0","gamestate":"none"}\\n\'; fi ;;',
+        '    matchzy_loadmatch) rm -f series-ended; cp "csgo/$path" received.json;',
+        "      match_id=$(sed -E 's/.*\"matchid\":([0-9]+).*/\\1/' received.json)",
+        '      printf "[LoadMatchFromJSON] Success with matchid: %s!\\n" "$match_id" ;;',
         "    quit) exit 0 ;;",
         "  esac",
         "done",
@@ -59,21 +67,32 @@ describe("CS2 match editor API", () => {
       { mode: 0o700 },
     );
     session = createCs2Session(directory);
-    app = createApp(directory, async () => [], session);
+    store = createTournamentStore(":memory:");
+    app = createApp(directory, async () => [], session, store);
   });
 
   afterEach(async () => {
     vi.unstubAllEnvs();
     await session?.shutdown();
+    store?.close();
     if (directory) await rm(directory, { recursive: true, force: true });
   });
 
-  function start(value = { buildId, match }, requestOrigin = origin, target = origin) {
-    return app.request(target + route, {
+  function post(
+    path: string,
+    value: unknown,
+    headers: Record<string, string> = { Origin: origin },
+    target = origin,
+  ) {
+    return app.request(target + path, {
       method: "POST",
-      headers: { "Content-Type": "application/json", Origin: requestOrigin },
+      headers: { "Content-Type": "application/json", ...headers },
       body: JSON.stringify(value),
     });
+  }
+
+  function start(value: unknown = { buildId, match }, requestOrigin = origin, target = origin) {
+    return post(route, value, { Origin: requestOrigin }, target);
   }
 
   test("launches the chosen map and only reports ready after loading the saved match", async () => {
@@ -157,5 +176,71 @@ describe("CS2 match editor API", () => {
       });
     });
     expect(await readdir(game)).toEqual(["cs2.sh", "csgo"]);
+  });
+
+  test("imports an authenticated series result and loads another map on the same server", async () => {
+    const participants = [
+      { id: "00000000-0000-4000-8000-000000000001", name: "Alice" },
+      { id: "00000000-0000-4000-8000-000000000002", name: "Charlie" },
+    ];
+    const tournament = store.create({ name: "Station cup", participants, accounts: [] });
+    const bracketPath = "/api/tournaments/" + tournament.id + "/bracket";
+    const created = await post(bracketPath, {
+      rosterRevision: tournament.revision,
+      participantIds: participants.map(({ id }) => id),
+      seeding: "manual",
+      bestOf: 1,
+    });
+    expect(created.status).toBe(201);
+    const { bracket } = (await created.json()) as { bracket: TournamentBracket };
+    const fixture = bracket.rounds[0]!.matches[0]!;
+    const pairing = { tournamentId: tournament.id, matchId: fixture.id };
+    expect((await start({ buildId, match, pairing })).status).toBe(409);
+    const config = { ...match, id: fixture.gameId };
+    expect((await start({ buildId, match: config, pairing })).status).toBe(202);
+    await vi.waitFor(() => expect(session.status()).toMatchObject({ phase: "running" }));
+    const loaded = JSON.parse(await readFile(join(game, "received.json"), "utf8")) as {
+      cvars: { get5_remote_log_header_value: string };
+    };
+    const event = {
+      event: "series_end",
+      matchid: config.id,
+      winner: { team: "team1" },
+      team1_series_score: 1,
+      team2_series_score: 0,
+    };
+    const headers = { [matchZyTokenHeader]: loaded.cvars.get5_remote_log_header_value };
+    expect((await post(matchZyEventsPath, event)).status).toBe(403);
+    expect((await post(matchZyEventsPath, { ...event, matchid: 21 }, headers)).status).toBe(204);
+    expect(session.status().scores).toBeUndefined();
+    expect((await post(matchZyEventsPath, event, headers)).status).toBe(204);
+    expect((await post(matchZyEventsPath, event, headers)).status).toBe(204);
+    expect(await (await app.request(origin + bracketPath)).json()).toMatchObject({
+      bracket: { revision: 2, champion: participants[0] },
+    });
+
+    await writeFile(join(game, "series-ended"), "");
+    await vi.waitFor(() =>
+      expect(session.status()).toMatchObject({ phase: "between", scores: [1, 0] }),
+    );
+    expect((await start({ buildId, match: { ...match, mode: "competitive" } })).status).toBe(409);
+    expect(
+      (
+        await start({
+          buildId,
+          match: { ...match, id: 22, maps: [{ name: "de_nuke", firstTeamSide: "ct" }] },
+        })
+      ).status,
+    ).toBe(202);
+    await vi.waitFor(() =>
+      expect(session.status()).toMatchObject({ phase: "running", matchId: 22, map: "de_nuke" }),
+    );
+    expect((await readFile(join(game, "launches.txt"), "utf8")).trim().split("\n")).toHaveLength(1);
+    const next = JSON.parse(await readFile(join(game, "received.json"), "utf8")) as unknown;
+    expect(next).toMatchObject({
+      matchid: 22,
+      maplist: ["de_nuke"],
+      team1: { players: { "76561202255233023": "Alice" } },
+    });
   });
 });

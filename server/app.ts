@@ -7,8 +7,9 @@ import { validator } from "hono/validator";
 import { z } from "zod";
 
 import { matchSchema } from "../scripts/match-config.ts";
+import { bindBracketResult, pairingSchema } from "./bracket-session.ts";
 import { buildIdSchema, listBuilds } from "./builds.ts";
-import { createCs2Session } from "./cs2-session.ts";
+import { createCs2Session, matchZyEventsPath, matchZyTokenHeader } from "./cs2-session.ts";
 import { localOperator } from "./local-operator.ts";
 import { createTournamentRoutes } from "./tournament-routes.ts";
 import { createTournamentStore } from "./tournament-store.ts";
@@ -18,7 +19,18 @@ const clientDirectory = fileURLToPath(
   new URL(source ? "../dist/client/" : "../client/", import.meta.url),
 );
 
-const startRequest = z.strictObject({ buildId: buildIdSchema, match: matchSchema });
+const startRequest = z.strictObject({
+  buildId: buildIdSchema,
+  match: matchSchema,
+  pairing: pairingSchema.optional(),
+});
+const seriesEnd = z.object({
+  matchid: z.number().int().positive(),
+  winner: z.object({ team: z.enum(["team1", "team2", "none"]) }),
+  team1_series_score: z.number().int().nonnegative(),
+  team2_series_score: z.number().int().nonnegative(),
+});
+const eventKind = z.object({ event: z.string() });
 const matchRequestLimit = 16 * 1024;
 export const cs2Session = createCs2Session();
 export const tournaments = createTournamentStore();
@@ -32,6 +44,22 @@ export function createApp(
   const app = new Hono()
     .get("/api/health", (c) => c.json({ status: "ok" as const }))
     .get("/api/cs2/builds", async (c) => c.json({ builds: await getBuilds() }))
+    .post(matchZyEventsPath, bodyLimit({ maxSize: 128 * 1024 }), async (c) => {
+      const token = c.req.header(matchZyTokenHeader);
+      if (!token || !session.acceptsEvents(token)) return c.body(null, 403);
+      const event = await c.req.json().catch(() => null);
+      const kind = eventKind.safeParse(event);
+      if (!kind.success) return c.body(null, 400);
+      if (kind.data.event !== "series_end") return c.body(null, 204);
+      const parsed = seriesEnd.safeParse(event);
+      if (!parsed.success) return c.body(null, 400);
+      const { matchid, winner, team1_series_score, team2_series_score } = parsed.data;
+      await session.reportResult(token, matchid, winner.team, [
+        team1_series_score,
+        team2_series_score,
+      ]);
+      return c.body(null, 204);
+    })
     .use("/api/cs2/session", localOperator)
     .get("/api/cs2/session", (c) => c.json(session.status()))
     .post(
@@ -50,13 +78,16 @@ export function createApp(
         return parsed.data;
       }),
       (c) => {
+        const { buildId, match, pairing } = c.req.valid("json");
+        const onResult = pairing && bindBracketResult(rosterStore, pairing, match);
+        if (pairing && !onResult)
+          return c.json(
+            { error: "This pairing is no longer ready, or its players or series have changed." },
+            409,
+          );
         try {
-          const { buildId, match } = c.req.valid("json");
-          if (!session.start(buildId, match))
-            return c.json(
-              { error: "A CS2 session is already active. Stop it before starting another match." },
-              409,
-            );
+          const error = session.start(buildId, match, onResult);
+          if (error) return c.json({ error }, 409);
           return c.json(session.status(), 202);
         } catch {
           return c.json(

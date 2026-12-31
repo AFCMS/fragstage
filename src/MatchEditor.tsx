@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router";
 
 import type { MatchConfig } from "../scripts/match-config.ts";
-import { matchSchema } from "../scripts/match-config.ts";
+import { matchSchema, steamId64 } from "../scripts/match-config.ts";
 import type { Tournament } from "../shared/tournament-roster.ts";
 import { api } from "./api.ts";
 import {
@@ -21,6 +21,7 @@ import { useTournaments } from "./use-tournaments.ts";
 const sessionApi = api.api.cs2.session;
 type Session = InferResponseType<typeof sessionApi.$get, 200>;
 type Team = MatchConfig["teams"][number];
+type Pairing = { tournamentId: number; matchId: number };
 const wingmanMaps = [
   "de_nuke",
   "de_inferno",
@@ -53,9 +54,41 @@ const phases: Record<Session["phase"], string> = {
   idle: "Not running",
   starting: "Starting CS2 and loading the match…",
   running: "Match ready",
+  between: "Server is running. Load the next match.",
+  loading: "Loading the next match…",
   stopping: "Stopping CS2…",
   failed: "CS2 could not run this match",
 };
+
+function stationKey(tournamentId: number) {
+  return "fragstage.stations." + tournamentId;
+}
+
+function withStationAccounts(match: MatchConfig, pairing?: Pairing): MatchConfig {
+  if (!pairing) return match;
+  try {
+    const stored: unknown = JSON.parse(
+      sessionStorage.getItem(stationKey(pairing.tournamentId)) ?? "null",
+    );
+    if (
+      Array.isArray(stored) &&
+      stored.length === 2 &&
+      stored.every((id) => steamId64.safeParse(id).success)
+    ) {
+      const [first, second] = match.teams;
+      return {
+        ...match,
+        teams: [
+          { ...first, players: [{ ...first.players[0]!, steamId: String(stored[0]) }] },
+          { ...second, players: [{ ...second.players[0]!, steamId: String(stored[1]) }] },
+        ],
+      };
+    }
+  } catch {
+    // The operator can still select accounts when browser storage is unavailable.
+  }
+  return match;
+}
 
 function useSession(pending: boolean) {
   const [session, setSession] = useState<Session>();
@@ -123,12 +156,14 @@ function TeamEditor({
   number,
   tournament,
   lineup,
+  fixedPlayers,
   onChange,
 }: {
   team: Team;
   number: number;
   tournament?: Tournament;
   lineup: Team["players"];
+  fixedPlayers: boolean;
   onChange: (value: Team) => void;
 }) {
   function updatePlayer(slot: number, field: "alias" | "steamId", value: string) {
@@ -154,7 +189,7 @@ function TeamEditor({
         const others = lineup.filter((item) => item !== player);
         return (
           <div className="match-player" key={index}>
-            {tournament?.participants.length ? (
+            {!fixedPlayers && tournament?.participants.length ? (
               <SelectField
                 label={label + " participant"}
                 name={"alias-" + suffix}
@@ -173,6 +208,7 @@ function TeamEditor({
                 name={"alias-" + suffix}
                 required
                 maxLength={64}
+                readOnly={fixedPlayers}
                 value={player.alias}
                 onChange={(event) => updatePlayer(index, "alias", event.target.value)}
               />
@@ -249,7 +285,7 @@ function BracketMatchEditor({ tournamentId, matchId }: { tournamentId: number; m
   }
   return (
     <MatchEditorForm
-      bracketLink={back}
+      pairing={{ tournamentId, matchId }}
       initial={{
         id: match.gameId,
         mode: "wingman",
@@ -263,8 +299,8 @@ function BracketMatchEditor({ tournamentId, matchId }: { tournamentId: number; m
   );
 }
 
-function MatchEditorForm({ initial, bracketLink }: { initial: MatchConfig; bracketLink?: string }) {
-  const [match, setMatch] = useState(initial);
+function MatchEditorForm({ initial, pairing }: { initial: MatchConfig; pairing?: Pairing }) {
+  const [match, setMatch] = useState(() => withStationAccounts(initial, pairing));
   const [buildId, setBuildId] = useState("");
   const [pending, setPending] = useState(false);
   const [feedback, setFeedback] = useState("");
@@ -275,7 +311,16 @@ function MatchEditorForm({ initial, bracketLink }: { initial: MatchConfig; brack
   const tournament = tournaments?.find(({ id }) => String(id) === tournamentId);
   const lineup = match.teams.flatMap(({ players }) => players);
   const { session, setSession, offline } = useSession(pending);
-  const build = buildId ? builds?.find(({ id }) => id === buildId) : builds?.[0];
+  const phase = session?.phase;
+  const between = phase === "between";
+  const active =
+    phase === "starting" ||
+    phase === "loading" ||
+    phase === "running" ||
+    between ||
+    phase === "stopping";
+  const selectedBuild = active ? session?.buildId : buildId;
+  const build = selectedBuild ? builds?.find(({ id }) => id === selectedBuild) : builds?.[0];
   const mapNames = build?.maps ?? fallbackMaps;
   const suggestions =
     match.mode === "wingman"
@@ -284,13 +329,24 @@ function MatchEditorForm({ initial, bracketLink }: { initial: MatchConfig; brack
           ...mapNames.filter((name) => !wingmanMaps.includes(name)),
         ]
       : mapNames;
-  const active =
-    session?.phase === "starting" || session?.phase === "running" || session?.phase === "stopping";
 
   function readConfig(value: unknown) {
     const parsed = matchSchema.safeParse(value);
     if (!parsed.success) {
       setFeedback(parsed.error.issues[0]?.message ?? "Invalid match configuration.");
+      return;
+    }
+    if (
+      pairing &&
+      (parsed.data.id !== initial.id ||
+        parsed.data.mode !== initial.mode ||
+        parsed.data.maps.length !== initial.maps.length ||
+        !parsed.data.teams.every(
+          ({ players }, index) =>
+            players.length === 1 && players[0]?.alias === initial.teams[index]?.players[0]?.alias,
+        ))
+    ) {
+      setFeedback("This JSON does not match the bracket pairing and series format.");
       return;
     }
     if (tournament) {
@@ -358,15 +414,28 @@ function MatchEditorForm({ initial, bracketLink }: { initial: MatchConfig; brack
 
   async function start(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (pending || active) return;
+    if (pending || (active && !between)) return;
     const config = readConfig(match);
     if (!config || !build) return;
     setPending(true);
     setFeedback("");
     try {
-      const response = await sessionApi.$post({ json: { buildId: build.id, match: config } });
-      if (response.status === 202) setSession(await response.json());
-      else {
+      const response = await sessionApi.$post({
+        json: { buildId: build.id, match: config, pairing },
+      });
+      if (response.status === 202) {
+        setSession(await response.json());
+        if (pairing) {
+          try {
+            sessionStorage.setItem(
+              stationKey(pairing.tournamentId),
+              JSON.stringify(config.teams.map(({ players }) => players[0]!.steamId)),
+            );
+          } catch {
+            // Remembering stations is optional; the match has already been accepted.
+          }
+        }
+      } else {
         const body: { error?: string } = await response.json();
         setFeedback(body.error ?? "Could not start CS2.");
       }
@@ -395,9 +464,10 @@ function MatchEditorForm({ initial, bracketLink }: { initial: MatchConfig; brack
   return (
     <>
       <h1>Configure match</h1>
-      {bracketLink && (
+      {pairing && (
         <p className="build-status">
-          <Link to={bracketLink}>Back to bracket</Link> · Record the score there after playing.
+          <Link to={"/bracket?tournament=" + pairing.tournamentId}>Back to bracket</Link>
+          {" · "}Completed scores are imported from MatchZy.
         </p>
       )}
       <form className="match-form" method="post" action="/api/cs2/session" onSubmit={start}>
@@ -412,6 +482,7 @@ function MatchEditorForm({ initial, bracketLink }: { initial: MatchConfig; brack
                 min={1}
                 max={2147483647}
                 required
+                readOnly={!!pairing}
                 value={match.id || ""}
                 onChange={(event) => setMatch({ ...match, id: Number(event.target.value) })}
               />
@@ -419,6 +490,7 @@ function MatchEditorForm({ initial, bracketLink }: { initial: MatchConfig; brack
                 label="Game mode"
                 name="mode"
                 value={match.mode}
+                disabled={!!pairing}
                 options={[
                   { value: "wingman", label: "Wingman" },
                   { value: "competitive", label: "Competitive" },
@@ -429,6 +501,7 @@ function MatchEditorForm({ initial, bracketLink }: { initial: MatchConfig; brack
                 label="Players per team"
                 name="team-size"
                 value={match.teams[0].players.length}
+                disabled={!!pairing}
                 options={[1, 2, 3, 4, 5].map((count) => ({
                   value: count,
                   label: String(count),
@@ -445,6 +518,7 @@ function MatchEditorForm({ initial, bracketLink }: { initial: MatchConfig; brack
                 label="Series"
                 name="series"
                 value={match.maps.length}
+                disabled={!!pairing}
                 options={[1, 3, 5].map((value) => ({ value, label: "Best of " + value }))}
                 onChange={changeMapCount}
               />
@@ -482,6 +556,7 @@ function MatchEditorForm({ initial, bracketLink }: { initial: MatchConfig; brack
               <SelectField
                 label="Tournament roster"
                 name="tournament"
+                disabled={!!pairing}
                 value={tournament?.id ?? 0}
                 options={[
                   { value: 0, label: "Manual entry" },
@@ -516,6 +591,7 @@ function MatchEditorForm({ initial, bracketLink }: { initial: MatchConfig; brack
                 number={1}
                 tournament={tournament}
                 lineup={lineup}
+                fixedPlayers={!!pairing}
                 onChange={(team) => setMatch({ ...match, teams: [team, match.teams[1]] })}
               />
               <TeamEditor
@@ -523,6 +599,7 @@ function MatchEditorForm({ initial, bracketLink }: { initial: MatchConfig; brack
                 number={2}
                 tournament={tournament}
                 lineup={lineup}
+                fixedPlayers={!!pairing}
                 onChange={(team) => setMatch({ ...match, teams: [match.teams[0], team] })}
               />
             </div>
@@ -535,6 +612,7 @@ function MatchEditorForm({ initial, bracketLink }: { initial: MatchConfig; brack
             <SelectField
               label="Installed build"
               name="build"
+              disabled={active}
               value={build?.id ?? null}
               placeholder="No build selected"
               onChange={setBuildId}
@@ -556,8 +634,10 @@ function MatchEditorForm({ initial, bracketLink }: { initial: MatchConfig; brack
                   ? phases[session.phase]
                   : "Checking CS2 status…"}
               {session?.message && <span>{session.message}</span>}
+              {session?.scores && <span>Last series score: {session.scores.join("–")}</span>}
+              {session?.resultMessage && <span>{session.resultMessage}</span>}
             </output>
-            {session?.phase === "running" && (
+            {session?.phase === "running" && !session.resultMessage && (
               <p>
                 Match {session.matchId} started on {session.map}.{" "}
                 {session.address ? (
@@ -570,22 +650,23 @@ function MatchEditorForm({ initial, bracketLink }: { initial: MatchConfig; brack
                     host’s IP on your network.
                   </>
                 )}{" "}
-                Then type <code>.ready</code> in chat.
+                If already connected, stay on the server. Type <code>.ready</code> once both players
+                are at their stations.
               </p>
             )}
             <div className="match-actions">
               <ActionButton
                 type="submit"
                 variant="primary"
-                disabled={!build || pending || active || offline || !session}
+                disabled={!build || pending || (active && !between) || offline || !session}
               >
-                Start CS2
+                {between ? "Load next match" : "Start CS2"}
               </ActionButton>
               <ActionButton
                 onClick={() => {
                   void stop();
                 }}
-                disabled={!active || pending || offline || session.phase === "stopping"}
+                disabled={!active || pending || offline || phase === "stopping"}
               >
                 Stop CS2
               </ActionButton>
