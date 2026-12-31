@@ -1,19 +1,14 @@
-import { spawn } from "node:child_process";
-import { once } from "node:events";
 import { constants } from "node:fs";
 import { access, readFile, realpath } from "node:fs/promises";
-import { isIPv4 } from "node:net";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 
 import { z } from "zod";
 
-const config = z.object({
-  port: z.coerce.number().int().min(1024).max(65535),
+import { buildInUseExitCode, launchCs2, serverAddress } from "./cs2-process.ts";
+
+const config = serverAddress.extend({
   map: z.string().regex(/^[a-z0-9_]{1,48}$/),
-  bind: z
-    .string()
-    .refine((value) => isIPv4(value) && value !== "0.0.0.0", "Specify one IPv4 interface"),
 });
 
 async function main() {
@@ -52,49 +47,9 @@ async function main() {
     "Starting CS2 build " + receipt.buildId + " on " + bind + ":" + port + " (" + map + ").",
   );
 
-  const child = spawn(
-    launcher,
-    [
-      "-dedicated",
-      "-console",
-      "-nobreakpad",
-      "-ip",
-      bind,
-      "-port",
-      String(port),
-      "+sv_lan",
-      "1",
-      "+game_type",
-      "0",
-      "+game_mode",
-      "2",
-      "+map",
-      map,
-    ],
-    { cwd: game, detached: true, stdio: ["pipe", "pipe", "pipe"] },
-  );
-  const closed = once(child, "close") as Promise<[number | null, NodeJS.Signals | null]>;
+  const { child, closed, stop } = launchCs2(game, { bind, port, map, mode: "wingman" });
   child.stdout.pipe(process.stdout);
   child.stderr.pipe(process.stderr);
-  // The engine can close its console early on a failed launch.
-  child.stdin.on("error", (error: NodeJS.ErrnoException) => {
-    if (error.code !== "EPIPE" && error.code !== "ERR_STREAM_DESTROYED")
-      console.error(error.message);
-  });
-
-  let stopping: NodeJS.Timeout | undefined;
-  function stop() {
-    if (stopping) return;
-    child.stdin.end("quit\n");
-    stopping = setTimeout(() => {
-      if (!child.pid) return;
-      try {
-        process.kill(-child.pid, "SIGKILL");
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ESRCH") console.error(String(error));
-      }
-    }, 7_000);
-  }
 
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
@@ -121,7 +76,8 @@ async function main() {
     child.stdout.on("data", inspectConsole);
     child.stderr.on("data", inspectConsole);
     probe = setInterval(() => {
-      if (listening && !stopping) child.stdin.write("status\nmeta list\ncss_plugins list\n");
+      if (listening && !child.stdin.writableEnded)
+        child.stdin.write("status\nmeta list\ncss_plugins list\n");
     }, 1_000);
     deadline = setTimeout(stop, 25_000);
   } else {
@@ -130,6 +86,7 @@ async function main() {
 
   try {
     const [exitCode, signal] = await closed;
+    if (exitCode === buildInUseExitCode) throw new Error("This CS2 build is already in use.");
     if (values.smoke && (!serverReady || !counterStrikeSharp || !matchzy)) {
       throw new Error("Smoke test did not observe a running map and both plugins.");
     }
@@ -140,7 +97,6 @@ async function main() {
     if (exitCode !== 0) throw new Error("CS2 did not exit cleanly (" + (signal ?? exitCode) + ").");
   } finally {
     clearTimeout(deadline);
-    clearTimeout(stopping);
     clearInterval(probe);
     process.off("SIGINT", stop);
     process.off("SIGTERM", stop);

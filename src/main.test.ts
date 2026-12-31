@@ -22,3 +22,13 @@ test("renders a direct overlay URL without organizer controls", () => {
   expect(page).toContain("<h1>Bracket</h1>");
   expect(page).not.toContain('aria-label="Organizer"');
 });
+
+test("renders the match editor with map, player, JSON and startup controls", () => {
+  const page = renderRoute("/match");
+  expect(page).toContain("<h1>Configure match</h1>");
+  expect(page).toContain("Map 1");
+  expect(page).toContain("Player 1 SteamID64");
+  expect(page).toContain("Load match JSON");
+  expect(page).toContain("Save match JSON");
+  expect(page).toContain("Start CS2");
+});

@@ -1,13 +1,15 @@
 # Fragstage
 
-A self-hosted web app and native CS2 server setup for small tournaments. This
-first slice provisions the dedicated server, reports installed builds, and
-provides the organizer and broadcast routes. Tournament administration and live
-OBS integration are not implemented yet; the overlay routes are previews.
+A self-hosted web app and native CS2 server setup for small tournaments.
+Register participants and shared Steam accounts in a saved tournament roster,
+then generate a single-elimination bracket and start each CS2 match from the
+match editor. Bracket scores are entered manually; live OBS integration is
+not implemented yet.
 
 ## Provision CS2
 
-Use an ordinary Linux x86-64 user, Node 26, pnpm 12, GNU coreutils, tar, and unzip.
+Use an ordinary Linux x86-64 user, Node 26, pnpm 12, GNU coreutils, tar, unzip,
+and `flock` (from util-linux).
 Install the native Linux version of CS2 in Steam. Let Steam finish updating
 before provisioning; no SteamCMD or game download is performed by Fragstage.
 
@@ -41,8 +43,9 @@ pnpm cs2:run --build /path/to/installed-build --map de_nuke
 The launch preset uses Wingman mode and binds to loopback by default. Smoke
 testing checks that the map runs and the plugins answer before requesting
 shutdown. Start without `--smoke` for the interactive CS2 console; enter
-`quit` to stop it. `--bind` selects a specific IPv4 interface. Keep it on
-loopback until you're ready to test access over the existing LAN or Tailscale.
+`quit` to stop it. `--bind` selects an IPv4 address or `0.0.0.0` for all
+interfaces. Keep it on loopback until you're ready to test access over the
+existing LAN or Tailscale.
 
 To configure a local duel, save a match description like this, replacing the
 illustrative Steam IDs and labels with the actual competitors' assignments:
@@ -75,6 +78,99 @@ Vite serves the frontend and proxies `/api` to Hono.
 
 For production, run `pnpm build` then `pnpm start`. Hono listens on
 `127.0.0.1:3000` and serves both the generated Vite assets and the API.
+
+1. Open **Tournaments** at <http://127.0.0.1:3000/tournaments> in production, or
+   `/tournaments` on the local Vite origin. Create a tournament and use **Add
+   participant** for everyone who will play. Participants do not need their
+   own Steam accounts.
+2. Under **Steam accounts**, add each available account once, with a label
+   and its 17-digit SteamID64. Save the roster. Rosters persist in SQLite at
+   `.fragstage/tournaments.sqlite3`; set `FRAGSTAGE_TOURNAMENT_DB` to use
+   another file on the host.
+3. Use **Open bracket** from the saved tournament. Choose manual seeding
+   (move players up or down) or a random draw and pick best of 1, 3 or 5.
+   The bracket uses everyone on the roster and gives first-round byes to
+   the highest seeds as needed. Generation saves the seeds and series format
+   in SQLite; later roster changes don't alter the draw.
+4. On a ready bracket pairing, use **Configure match** to prefill the
+   one-player-per-side lineup and series. Choose the actual Steam account
+   each player will use. An account can represent different participants
+   in different matches, but cannot occupy both slots in one match.
+5. After the match, return to **Bracket → Record score** and enter maps won
+   by each player. The winner advances automatically. You can correct
+   a result until a later result depends on it. MatchZy scores are not imported.
+
+Choose the build, game mode, maps and starting sides as before. Manual
+entry is still available in the [match editor](http://127.0.0.1:3000/match)
+for standalone matches. **Save match JSON** downloads
+that match only, not the whole tournament roster, and **Load match JSON**
+restores it without starting the server.
+
+**Start CS2** launches the selected installation on the first map and passes
+the configuration to MatchZy. Once the editor says **Match ready**, follow the
+displayed connection instructions, then type `.ready` in CS2 chat. **Stop CS2** stops
+the match process started by this Hono instance; closing Hono also requests
+shutdown. Edit or load another configuration and stop the current match before
+starting it.
+
+### Let a computer on your LAN join
+
+1. On the host, run `ip -br -4 address show scope global`. Choose the IPv4
+   address on the Ethernet or Wi-Fi network shared with the other computer,
+   not a Docker or VPN interface. For example, if it is `10.0.1.49`:
+
+   ```sh
+   pnpm build
+   FRAGSTAGE_CS2_BIND=10.0.1.49 FRAGSTAGE_CS2_PORT=27015 pnpm start
+   ```
+
+   Stop any existing Fragstage instance first. In development, apply those
+   variables to `pnpm dev:api`; run `pnpm dev` separately as usual.
+
+2. On the host, open the match editor at <http://127.0.0.1:3000/match> and
+   click **Start CS2**. When the match is ready, open the developer console
+   in CS2 on the other computer and enter:
+
+   ```text
+   connect 10.0.1.49:27015
+   ```
+
+3. If the connection times out, check that the computers are on the same
+   LAN and the Wi-Fi network does not isolate clients. If the host firewall
+   is blocking the game, allow inbound UDP port `27015` on the LAN interface
+   or from the local subnet. No router port forwarding or Tailscale is needed.
+
+You can set `FRAGSTAGE_CS2_BIND=0.0.0.0` to listen on all IPv4 interfaces.
+Players still connect to the host's LAN IP, never to `0.0.0.0`.
+The organizer UI stays on loopback. For a game without the UI, use
+`pnpm cs2:run --build /path/to/installed-build --bind 10.0.1.49 --port 27015 --map de_nuke`.
+
+#### Fedora Wi-Fi hotspot: CS2 is ready, but the client cannot connect
+
+Use the host's **hotspot IPv4 address**, not its Ethernet address. On the host
+where this was diagnosed, the hotspot was `wlp7s0` at `10.42.0.1`. Bind CS2 to
+that address or to `0.0.0.0`.
+
+Fedora's firewalld can block UDP `27015` on a NetworkManager hotspot even
+when Fragstage says **Match ready**. On the host, run
+`firewall-cmd --get-active-zones` to check the hotspot's zone. If it is
+`nm-shared`, allow the game port there:
+
+```sh
+sudo firewall-cmd --zone=nm-shared --add-port=27015/udp --timeout=2h
+```
+
+Use your configured game port if it differs from `27015`. This opens only
+the game port in the hotspot zone and expires after two hours. No CS2 restart
+is needed for the firewall change. On the other PC, open the CS2 developer
+console and enter the hotspot address:
+
+```text
+connect 10.42.0.1:27015
+```
+
+### Run the web app as a service
+
 The host can run it under a user-level systemd unit; use the actual paths from
 `command -v node` and your checkout:
 
@@ -94,8 +190,8 @@ WantedBy=default.target
 
 After building, save it as `~/.config/systemd/user/fragstage.service` and run
 `systemctl --user daemon-reload` and `systemctl --user enable --now fragstage`.
-This example does not publish the organizer interface, start a game, or enable
-OBS access remotely.
+The service does not publish the organizer interface or enable OBS access
+remotely. It only starts CS2 when requested through the match editor.
 
 ## Checks and design notes
 

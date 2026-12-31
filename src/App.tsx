@@ -1,8 +1,9 @@
-import type { InferResponseType } from "hono/client";
-import { useEffect, useState } from "react";
 import { Link, NavLink, Outlet, Route, Routes } from "react-router";
 
-import { api } from "./api.ts";
+import { Bracket } from "./Bracket.tsx";
+import { MatchEditor } from "./MatchEditor.tsx";
+import { TournamentRoster } from "./TournamentRoster.tsx";
+import { useBuilds } from "./use-builds.ts";
 
 const overlays = {
   welcome: "Welcome",
@@ -13,29 +14,6 @@ const overlays = {
   standby: "Standby",
   winner: "Winner",
 };
-
-function useBuilds() {
-  type BuildResponse = InferResponseType<typeof api.api.cs2.builds.$get>;
-  const [builds, setBuilds] = useState<BuildResponse["builds"]>();
-  const [failed, setFailed] = useState(false);
-  useEffect(() => {
-    const request = new AbortController();
-    async function load() {
-      try {
-        const response = await api.api.cs2.builds.$get(undefined, {
-          init: { signal: request.signal },
-        });
-        if (!response.ok) throw new Error("Cannot read the server builds.");
-        setBuilds((await response.json()).builds);
-      } catch {
-        if (!request.signal.aborted) setFailed(true);
-      }
-    }
-    void load();
-    return () => request.abort();
-  }, []);
-  return { builds, failed };
-}
 
 function OrganizerLayout() {
   return (
@@ -51,6 +29,9 @@ function OrganizerLayout() {
           <NavLink end to="/">
             Dashboard
           </NavLink>
+          <NavLink to="/tournaments">Tournaments</NavLink>
+          <NavLink to="/bracket">Bracket</NavLink>
+          <NavLink to="/match">Configure match</NavLink>
           <NavLink to="/server">CS2 server</NavLink>
           <NavLink to="/production">Broadcast</NavLink>
         </nav>
@@ -70,8 +51,9 @@ function Dashboard() {
       <h1>Tournament dashboard</h1>
       <div className="rundown">
         <section className="feature">
-          <h2>Next match</h2>
-          <p>Match scheduling is not connected yet.</p>
+          <h2>Tournament roster</h2>
+          <p>Register everyone once, then select the lineup when you configure a match.</p>
+          <Link to="/tournaments">Manage tournaments</Link>
         </section>
         <section className="panel">
           <h2>Server installation</h2>
@@ -96,6 +78,9 @@ function ServerBuilds() {
   return (
     <>
       <h1>CS2 server</h1>
+      <p className="build-status">
+        <Link to="/match">Configure a match and start CS2</Link>
+      </p>
       <section className="panel">
         <h2>Dedicated installations</h2>
         {failed && <output className="build-status">Could not reach the server API.</output>}
@@ -161,6 +146,9 @@ function App() {
     <Routes>
       <Route element={<OrganizerLayout />}>
         <Route index element={<Dashboard />} />
+        <Route path="tournaments" element={<TournamentRoster />} />
+        <Route path="bracket" element={<Bracket />} />
+        <Route path="match" element={<MatchEditor />} />
         <Route path="server" element={<ServerBuilds />} />
         <Route path="production" element={<Broadcast />} />
         <Route

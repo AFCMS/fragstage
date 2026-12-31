@@ -1,8 +1,8 @@
 import { serve } from "@hono/node-server";
 
-import app from "./app.ts";
+import app, { cs2Session, tournaments } from "./app.ts";
 
-serve(
+const server = serve(
   {
     fetch: app.fetch,
     port: 3000,
@@ -12,3 +12,11 @@ serve(
     console.log(`Server is running on http://localhost:${info.port}`);
   },
 );
+
+function shutdown() {
+  server.close(() => tournaments.close());
+  void cs2Session.shutdown();
+}
+
+process.once("SIGINT", shutdown);
+process.once("SIGTERM", shutdown);
