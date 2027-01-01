@@ -17,8 +17,7 @@
   font: inherit;
 }
 
-.fs-control:focus-visible,
-.fs-autocomplete-toggle:focus-visible {
+.fs-control:focus-visible {
   outline: 2px solid #ffb578;
   outline-offset: 3px;
 }
@@ -41,8 +40,7 @@
 }
 
 .fs-select,
-.fs-button,
-.fs-autocomplete-toggle {
+.fs-button {
   cursor: pointer;
 }
 
@@ -78,23 +76,6 @@
   color: #ffb578;
 }
 
-.fs-autocomplete {
-  position: relative;
-}
-
-.fs-autocomplete .fs-input {
-  padding-inline-end: 3rem;
-  font-variant-numeric: tabular-nums;
-}
-
-.fs-autocomplete-toggle {
-  position: absolute;
-  inset: 0 0 0 auto;
-  display: grid;
-  place-items: center;
-  inline-size: 3rem;
-}
-
 .fs-positioner {
   z-index: 20;
 }
@@ -121,17 +102,13 @@
   display: none;
 }
 
-.fs-option,
-.fs-empty {
-  padding: 0.5rem 0.75rem;
-  overflow-wrap: anywhere;
-}
-
 .fs-option {
   display: flex;
   justify-content: space-between;
   align-items: center;
   gap: 0.5rem;
+  padding: 0.5rem 0.75rem;
+  overflow-wrap: anywhere;
   cursor: default;
 }
 

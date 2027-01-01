@@ -29,10 +29,20 @@ export const mapName = z
   .string()
   .regex(/^de_[a-z0-9_]{1,45}$/, "Enter a map name such as de_nuke.");
 
+export const defaultRoundsToWin = { wingman: 9, competitive: 13 };
+// The engine's regulation round limit is a signed 32-bit integer.
+export const maxRoundsToWin = 2 ** 30;
+
 export const matchSchema = z
   .strictObject({
     id: z.number().int().min(1).max(2_147_483_647),
     mode: z.enum(["wingman", "competitive"]),
+    roundsToWin: z
+      .number({ error: "Enter the number of rounds needed to win." })
+      .int("Use a whole number of rounds.")
+      .min(1, "Enter at least one round to win.")
+      .max(maxRoundsToWin)
+      .optional(),
     teams: z.tuple([team, team]),
     maps: z
       .array(
@@ -67,7 +77,11 @@ export const matchSchema = z
         message: "Choose distinct maps for the series.",
       });
     }
-  });
+  })
+  .transform((match) => ({
+    ...match,
+    roundsToWin: match.roundsToWin ?? defaultRoundsToWin[match.mode],
+  }));
 
 export type MatchConfig = z.infer<typeof matchSchema>;
 
@@ -75,6 +89,7 @@ export function toMatchZyConfig(input: unknown) {
   const {
     id,
     mode,
+    roundsToWin,
     teams: [first, second],
     maps,
   } = matchSchema.parse(input);
@@ -97,6 +112,13 @@ export function toMatchZyConfig(input: unknown) {
     map_sides: maps.map(({ firstTeamSide }) => "team1_" + firstTeamSide),
     skip_veto: true,
     clinch_series: true,
+    cvars: {
+      matchzy_ready_mode: "1",
+      // Clinch with a majority of regulation rounds. A tie still uses the normal overtime rules.
+      mp_maxrounds: String(Math.max(1, 2 * (roundsToWin - 1))),
+      mp_match_can_clinch: "1",
+      ...(roundsToWin === 1 && { mp_halftime: "0" }),
+    },
     team1: roster(first),
     team2: roster(second),
   };

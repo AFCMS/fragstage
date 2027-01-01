@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 
-import { toMatchZyConfig } from "./match-config.ts";
+import { maxRoundsToWin, toMatchZyConfig } from "./match-config.ts";
 
 const duel = {
   id: 21,
@@ -20,9 +20,36 @@ test("generates one player's Steam ID and display alias per Wingman team", () =>
     min_players_to_ready: 1,
     num_maps: 1,
     map_sides: ["team1_ct"],
+    cvars: { mp_maxrounds: "16", mp_match_can_clinch: "1" },
     team1: { players: { "76561202255233023": "Alice" } },
     team2: { players: { "76561202255233022": "Charlie" } },
   });
+});
+
+test("defaults old Competitive match files to a 13-round win", () => {
+  expect(toMatchZyConfig({ ...duel, mode: "competitive" }).cvars).toEqual({
+    matchzy_ready_mode: "1",
+    mp_maxrounds: "24",
+    mp_match_can_clinch: "1",
+  });
+});
+
+test("sets the regulation limit without changing overtime", () => {
+  expect(toMatchZyConfig({ ...duel, roundsToWin: 5 }).cvars).toEqual({
+    matchzy_ready_mode: "1",
+    mp_maxrounds: "8",
+    mp_match_can_clinch: "1",
+  });
+  expect(toMatchZyConfig({ ...duel, roundsToWin: 1 }).cvars).toMatchObject({
+    mp_maxrounds: "1",
+    mp_halftime: "0",
+  });
+});
+
+test("rejects round targets that can't be passed to CS2", () => {
+  for (const roundsToWin of [0, -1, 2.5, maxRoundsToWin + 1, "7"]) {
+    expect(() => toMatchZyConfig({ ...duel, roundsToWin })).toThrow(/roundsToWin/);
+  }
 });
 
 test("rejects one Steam account assigned to both teams", () => {

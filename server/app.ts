@@ -11,6 +11,7 @@ import { bindBracketResult, pairingSchema } from "./bracket-session.ts";
 import { buildIdSchema, listBuilds } from "./builds.ts";
 import { createCs2Session, matchZyEventsPath, matchZyTokenHeader } from "./cs2-session.ts";
 import { localOperator } from "./local-operator.ts";
+import { createSteamAccountRoutes } from "./steam-account-routes.ts";
 import { createTournamentRoutes } from "./tournament-routes.ts";
 import { createTournamentStore } from "./tournament-store.ts";
 
@@ -31,6 +32,7 @@ const seriesEnd = z.object({
   team2_series_score: z.number().int().nonnegative(),
 });
 const eventKind = z.object({ event: z.string() });
+const cancelRequest = z.strictObject({ key: z.uuid() });
 const matchRequestLimit = 16 * 1024;
 export const cs2Session = createCs2Session();
 export const tournaments = createTournamentStore();
@@ -97,7 +99,23 @@ export function createApp(
         }
       },
     )
+    .post(
+      "/api/cs2/session/cancel",
+      localOperator,
+      bodyLimit({ maxSize: 1024 }),
+      validator("json", (input: z.input<typeof cancelRequest>, c) => {
+        const parsed = cancelRequest.safeParse(input);
+        return parsed.success
+          ? parsed.data
+          : c.json({ error: "Select a confirmed match to cancel." }, 400);
+      }),
+      (c) => {
+        const error = session.cancelMatch(c.req.valid("json").key);
+        return error ? c.json({ error }, 409) : c.json(session.status(), 202);
+      },
+    )
     .delete("/api/cs2/session", (c) => c.json(session.stop()))
+    .route("/api/steam-accounts", createSteamAccountRoutes(rosterStore))
     .route("/api/tournaments", createTournamentRoutes(rosterStore));
 
   app.all("/api", (c) => c.json({ error: "API route not found" }, 404));

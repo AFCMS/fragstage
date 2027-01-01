@@ -1,4 +1,3 @@
-import { Autocomplete } from "@base-ui/react/autocomplete";
 import { Button } from "@base-ui/react/button";
 import { Field } from "@base-ui/react/field";
 import { Input } from "@base-ui/react/input";
@@ -98,56 +97,6 @@ export function SelectField<Value extends string | number>({
         </Select.Portal>
       </Select.Root>
     </div>
-  );
-}
-
-export function AutocompleteField({
-  label,
-  name,
-  value,
-  options,
-  onChange,
-}: {
-  label: string;
-  name: string;
-  value: string;
-  options: string[];
-  onChange: (value: string) => void;
-}) {
-  return (
-    <Field.Root className="fs-field" name={name}>
-      <Autocomplete.Root items={options} value={value} onValueChange={onChange}>
-        <Field.Label>{label}</Field.Label>
-        <div className="fs-autocomplete">
-          <Autocomplete.Input
-            className="fs-control fs-input"
-            required
-            autoComplete="off"
-            spellCheck={false}
-          />
-          <Autocomplete.Trigger
-            className="fs-autocomplete-toggle"
-            aria-label={"Show suggestions for " + label}
-          >
-            <span className="fs-caret" aria-hidden="true" />
-          </Autocomplete.Trigger>
-        </div>
-        <Autocomplete.Portal>
-          <Autocomplete.Positioner className="fs-positioner" sideOffset={6}>
-            <Autocomplete.Popup className="fs-menu">
-              <Autocomplete.Empty className="fs-empty">No matching suggestions.</Autocomplete.Empty>
-              <Autocomplete.List className="fs-options">
-                {(option: string) => (
-                  <Autocomplete.Item key={option} value={option} className="fs-option">
-                    {option}
-                  </Autocomplete.Item>
-                )}
-              </Autocomplete.List>
-            </Autocomplete.Popup>
-          </Autocomplete.Positioner>
-        </Autocomplete.Portal>
-      </Autocomplete.Root>
-    </Field.Root>
   );
 }
 

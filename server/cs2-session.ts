@@ -4,18 +4,30 @@ import { access, lstat, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { createInterface } from "node:readline";
 
+import { liveAliasesPlugin } from "../scripts/cs2-aliases.ts";
 import { buildInUseExitCode, launchCs2, serverAddress } from "../scripts/cs2-process.ts";
 import type { MatchConfig } from "../scripts/match-config.ts";
 import { toMatchZyConfig } from "../scripts/match-config.ts";
 import type { BracketResult } from "../shared/tournament-bracket.ts";
 import { isSeriesScore } from "../shared/tournament-bracket.ts";
 import { readBuild } from "./builds.ts";
+import { readMatchZyStatus } from "./matchzy-status.ts";
 
 type Scores = BracketResult["scores"];
 type Address = ReturnType<typeof serverAddress.parse>;
 
 interface SessionStatus {
-  phase: "idle" | "starting" | "running" | "between" | "loading" | "stopping" | "failed";
+  phase:
+    | "idle"
+    | "starting"
+    | "running"
+    | "between"
+    | "loading"
+    | "checking"
+    | "blocked"
+    | "canceling"
+    | "stopping"
+    | "failed";
   buildId?: string;
   matchId?: number;
   map?: string;
@@ -24,7 +36,12 @@ interface SessionStatus {
   message?: string;
   scores?: Scores;
   resultMessage?: string;
+  cancelTarget?: { matchId: number; key: string };
 }
+
+type MatchUpdate = Pick<SessionStatus, "phase" | "message" | "cancelTarget">;
+type Load = { kind: "load"; id: number; problem?: string };
+type Cancel = { kind: "cancel"; timedOut?: boolean };
 
 export const matchZyEventsPath = "/api/cs2/events";
 export const matchZyTokenHeader = "X-Fragstage-Match";
@@ -34,6 +51,7 @@ interface Attempt {
   token: string;
   onResult?: (scores: Scores) => Promise<boolean>;
   reported?: boolean;
+  cancelRequested?: boolean;
 }
 
 interface Game {
@@ -43,6 +61,7 @@ interface Game {
   attempt: Attempt;
   maps?: string[];
   load?: (attempt: Attempt) => void;
+  cancel?: () => void;
   done?: Promise<void>;
 }
 
@@ -68,7 +87,8 @@ function matchStatus(phase: SessionStatus["phase"], game: Game): SessionStatus {
 
 async function serveMatches(
   active: Game,
-  update: (phase: "running" | "between") => void,
+  update: (change: MatchUpdate) => void,
+  matchTimeoutMs: number,
   directory?: string,
 ) {
   const {
@@ -90,6 +110,10 @@ async function serveMatches(
   if (!(await lstat(launcher)).isFile())
     throw new Error("The CS2 launcher must be a regular file.");
   await access(launcher, constants.X_OK);
+  const canRefreshAliases = await access(join(csgo, liveAliasesPlugin), constants.R_OK).then(
+    () => true,
+    () => false,
+  );
   signal.throwIfAborted();
 
   const staging = await mkdtemp(join(csgo, "fragstage-web-"));
@@ -97,9 +121,11 @@ async function serveMatches(
     let fileNumber = 0;
     async function stage(attempt: Attempt) {
       const filename = "match-" + ++fileNumber + ".json";
+      const matchConfig = toMatchZyConfig(attempt.match);
       const config = {
-        ...toMatchZyConfig(attempt.match),
+        ...matchConfig,
         cvars: {
+          ...matchConfig.cvars,
           get5_remote_log_url: "http://127.0.0.1:3000" + matchZyEventsPath,
           get5_remote_log_header_key: matchZyTokenHeader,
           get5_remote_log_header_value: attempt.token,
@@ -118,41 +144,141 @@ async function serveMatches(
     });
     signal.addEventListener("abort", stop, { once: true });
     let listening = false;
-    let started = false;
-    let pendingId: number | undefined;
-    let failure: Error | undefined;
+    let serverReady = false;
+    let startupTimedOut = false;
+    let pending: Load | Cancel | undefined;
+    let expectedPath: string | undefined;
+    let observed: { id: number; path: string; key: string } | undefined;
+    let query: { marker: string; lastSentAt: number; seen: boolean } | undefined;
     let stagingNext: Promise<void> | undefined;
-
-    function fail(error: Error) {
-      failure = error;
-      stop();
-    }
 
     function send(command: string) {
       if (!signal.aborted && !child.stdin.writableEnded) child.stdin.write(command + "\n");
     }
 
+    function checkMatchZy() {
+      const now = performance.now();
+      if (query && now - query.lastSentAt < Math.min(matchTimeoutMs, 3_000)) return;
+      // Reuse the tag until a reply arrives. Only a load or cancel invalidates older replies.
+      query ??= { marker: "fragstage_status_" + randomUUID(), lastSentAt: now, seen: false };
+      query.lastSentAt = now;
+      send("echo " + query.marker + "\nget5_status");
+    }
+
     const probe = setInterval(() => {
-      if (pendingId !== undefined) return;
-      if (started) send("get5_status");
+      if (pending?.kind === "load" && !pending.problem) return;
+      if (serverReady) checkMatchZy();
       else if (listening) send("status");
     }, 750);
     let timeout = setTimeout(() => {
-      fail(new Error("CS2 or MatchZy did not report a ready match."));
+      startupTimedOut = true;
+      stop();
     }, 35_000);
 
-    active.load = (attempt) => {
-      // Ignore idle replies to polls sent before this load began.
-      pendingId = attempt.match.id;
-      timeout = setTimeout(
-        () => fail(new Error("MatchZy did not confirm the next match.")),
-        20_000,
-      );
-      stagingNext = stage(attempt)
-        .then((path) => send("matchzy_loadmatch " + path))
-        .catch((error: unknown) => {
-          if (!signal.aborted) fail(error instanceof Error ? error : new Error(String(error)));
+    function publish(phase: MatchUpdate["phase"], message?: string, cancelable = false) {
+      update({
+        phase,
+        message,
+        cancelTarget:
+          cancelable && observed ? { matchId: observed.id, key: observed.key } : undefined,
+      });
+    }
+
+    function checkLoad(load: Load, problem: string) {
+      if (pending !== load || signal.aborted) return;
+      clearTimeout(timeout);
+      load.problem = problem;
+      publish("checking", problem + " Checking what is loaded on the server.");
+      checkMatchZy();
+    }
+
+    function showLoaded(id: number, path: string, message?: string) {
+      clearTimeout(timeout);
+      pending = undefined;
+      observed = { id, path, key: randomUUID() };
+      if (id === active.attempt.match.id && path === expectedPath) {
+        if (canRefreshAliases) send("fragstage_apply_aliases " + path);
+        const notice = canRefreshAliases
+          ? message
+          : [
+              message,
+              "To refresh names without reconnecting, update this dedicated build with pnpm cs2:setup.",
+            ]
+              .filter(Boolean)
+              .join(" ");
+        publish("running", notice, true);
+      } else {
+        if (canRefreshAliases) send("fragstage_clear_aliases");
+        publish(
+          "blocked",
+          "MatchZy has a different match loaded. Wait for it to finish or cancel it.",
+          true,
+        );
+      }
+    }
+
+    function applyStatus(status: NonNullable<ReturnType<typeof readMatchZyStatus>>) {
+      if (status.state === "empty") {
+        if (!pending && !observed) return;
+        clearTimeout(timeout);
+        const message =
+          pending?.kind === "load"
+            ? "MatchZy has no match loaded. Check the configuration and try again."
+            : pending?.kind === "cancel"
+              ? "Match cleared. The CS2 server is still running."
+              : undefined;
+        pending = undefined;
+        observed = undefined;
+        if (canRefreshAliases) send("fragstage_clear_aliases");
+        publish("between", message);
+        return;
+      }
+      if (pending?.kind === "cancel" && !pending.timedOut) return;
+      if (!pending && observed?.id === status.id && observed.path === status.path) return;
+      const message =
+        pending?.kind === "cancel"
+          ? "MatchZy has not cleared this match. You can try canceling it again."
+          : pending?.kind === "load"
+            ? "MatchZy confirmed the match is loaded."
+            : undefined;
+      showLoaded(status.id, status.path, message);
+    }
+
+    function beginLoad(attempt: Attempt, config: Promise<string>) {
+      const load: Load = { kind: "load", id: attempt.match.id };
+      pending = load;
+      observed = undefined;
+      query = undefined;
+      expectedPath = undefined;
+      // Allow staging to finish before starting the confirmation clock. Never send a load
+      // command after its state has already been resolved.
+      stagingNext = config
+        .then((path) => {
+          if (pending !== load || signal.aborted) return;
+          expectedPath = path;
+          send("matchzy_loadmatch " + path);
+          timeout = setTimeout(() => {
+            checkLoad(load, "MatchZy did not confirm the match load.");
+          }, matchTimeoutMs);
+        })
+        .catch(() => {
+          checkLoad(load, "Could not write the match configuration.");
         });
+    }
+
+    active.load = (attempt) => beginLoad(attempt, stage(attempt));
+    active.cancel = () => {
+      const cancel: Cancel = { kind: "cancel" };
+      pending = cancel;
+      query = undefined;
+      publish("canceling");
+      send("get5_endmatch");
+      checkMatchZy();
+      timeout = setTimeout(() => {
+        cancel.timedOut = true;
+        publish("checking", "MatchZy did not confirm cancellation. Checking what is loaded.");
+        checkMatchZy();
+      }, matchTimeoutMs);
     };
 
     const outputs = [child.stdout, child.stderr].map((input) =>
@@ -160,30 +286,34 @@ async function serveMatches(
     );
     for (const output of outputs) {
       output.on("line", (line: string) => {
-        if (signal.aborted || failure) return;
+        if (signal.aborted || startupTimedOut) return;
         listening ||= line.includes("Network socket 'server' opened on port " + address.port);
         if (
-          !started &&
-          pendingId === undefined &&
+          !serverReady &&
           line.includes("Server:  Running [" + address.bind + ":" + address.port + "]")
         ) {
-          pendingId = first.match.id;
-          send("matchzy_loadmatch " + firstConfig);
-        } else if (
-          pendingId !== undefined &&
-          line.includes("[LoadMatchFromJSON] Success with matchid: " + pendingId + "!")
-        ) {
           clearTimeout(timeout);
-          pendingId = undefined;
-          started = true;
-          update("running");
-        } else if (
-          started &&
-          pendingId === undefined &&
-          line.startsWith('{"plugin_version":') &&
-          line.includes('"gamestate":"none"')
-        ) {
-          update("between");
+          serverReady = true;
+          beginLoad(first, Promise.resolve(firstConfig));
+        } else if (pending?.kind === "load" && !pending.problem && expectedPath) {
+          if (line.includes("[LoadMatchFromJSON] Success with matchid: " + pending.id + "!"))
+            showLoaded(pending.id, expectedPath);
+          else if (
+            /\[LoadMatch\] (?:A match is already setup|Provided file does not exist)|\[LoadMatch - FATAL\]/.test(
+              line,
+            )
+          )
+            checkLoad(pending, "MatchZy rejected the match load.");
+        } else if (query) {
+          const marker = line.trim().replace(/^\[Console\] /, "");
+          if (marker.startsWith("fragstage_status_")) query.seen = marker === query.marker;
+          else if (query.seen) {
+            const status = readMatchZyStatus(line);
+            if (status) {
+              query = undefined;
+              applyStatus(status);
+            }
+          }
         }
       });
     }
@@ -191,16 +321,16 @@ async function serveMatches(
     try {
       const [code, exitSignal] = await closed;
       if (code === buildInUseExitCode) throw new Error("This CS2 build is already in use.");
-      if (failure) throw failure;
+      if (startupTimedOut) throw new Error("CS2 did not report a running server.");
       if (code !== 0) {
         const detail = exitSignal ?? code;
         if (signal.aborted) return "CS2 stopped with exit status " + detail + ".";
-        const operation = started
+        const operation = serverReady
           ? "CS2 exited unexpectedly"
           : "CS2 exited before loading the match";
         throw new Error(operation + " (" + detail + ").");
       }
-      if (!started && !signal.aborted) throw new Error("CS2 exited before loading the match.");
+      if (!serverReady && !signal.aborted) throw new Error("CS2 exited before loading the match.");
       return "CS2 is stopped.";
     } finally {
       signal.removeEventListener("abort", stop);
@@ -214,7 +344,7 @@ async function serveMatches(
   }
 }
 
-export function createCs2Session(directory?: string) {
+export function createCs2Session(directory?: string, matchTimeoutMs = 20_000) {
   const attempts = new Map<string, Attempt>();
   let state: SessionStatus = { phase: "idle" };
   let active: Game | undefined;
@@ -228,7 +358,7 @@ export function createCs2Session(directory?: string) {
   function start(buildId: string, match: MatchConfig, onResult?: Attempt["onResult"]) {
     if (shuttingDown) return "The CS2 server is shutting down.";
     if (active && state.phase !== "between")
-      return "Wait for the current series to finish, or stop CS2 to abandon it.";
+      return "Wait for MatchZy to clear the current match before loading another.";
     if (active && (active.buildId !== buildId || active.attempt.match.mode !== match.mode))
       return "Keep the current build and game mode, or stop CS2 to change them.";
     const unavailable = active?.maps && missingMap(match, active.maps);
@@ -261,9 +391,10 @@ export function createCs2Session(directory?: string) {
     state = matchStatus("starting", game);
     game.done = serveMatches(
       game,
-      (phase) => {
-        state = { ...state, phase };
+      (change) => {
+        state = { ...state, ...change };
       },
+      matchTimeoutMs,
       directory,
     )
       .then((message) => {
@@ -276,6 +407,7 @@ export function createCs2Session(directory?: string) {
             : {
                 ...state,
                 phase: "failed",
+                cancelTarget: undefined,
                 message: error instanceof Error ? error.message : String(error),
               };
       })
@@ -287,10 +419,17 @@ export function createCs2Session(directory?: string) {
 
   function stop() {
     if (active && !active.controller.signal.aborted) {
-      state = { ...state, phase: "stopping" };
+      state = { ...state, phase: "stopping", cancelTarget: undefined };
       active.controller.abort();
     }
     return state;
+  }
+
+  function cancelMatch(key: string) {
+    if (!active?.cancel || state.cancelTarget?.key !== key)
+      return "The loaded match has changed or is not confirmed. Check the server status.";
+    active.attempt.cancelRequested = true;
+    active.cancel();
   }
 
   async function reportResult(
@@ -302,6 +441,7 @@ export function createCs2Session(directory?: string) {
     const attempt = attempts.get(token);
     if (!attempt || attempt.match.id !== matchId || attempt.reported) return;
     attempt.reported = true;
+    if (winner === "none" && attempt.cancelRequested) return;
 
     const won =
       winner === "team1" ? scores[0] > scores[1] : winner === "team2" && scores[1] > scores[0];
@@ -324,6 +464,7 @@ export function createCs2Session(directory?: string) {
   return {
     start,
     stop,
+    cancelMatch,
     status: () => state,
     acceptsEvents: (token: string) => attempts.has(token),
     reportResult,

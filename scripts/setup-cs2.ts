@@ -20,6 +20,7 @@ import { parseArgs, promisify } from "node:util";
 
 import { z } from "zod";
 
+import { installLiveAliases } from "./cs2-aliases.ts";
 import { discoverSteam, filesystem, inspectSteamApp, probeFile, within } from "./steam.ts";
 
 const execFile = promisify(execFileCallback);
@@ -244,7 +245,8 @@ async function main() {
           throw new Error("The versioned target is not a matching Fragstage build.");
         }
         await verifyInstallation(target);
-        console.log("Already installed: " + target);
+        await installLiveAliases(target, workspace);
+        console.log("Updated the live alias plugin in: " + target);
         return;
       }
       await execFile("cp", [
@@ -260,6 +262,7 @@ async function main() {
         throw new Error("Steam updated during copy. Run setup again.");
       await access(join(staging, "game/cs2.sh"), constants.X_OK);
       await installPlugins(lock, workspace, staging, values.archives);
+      await installLiveAliases(staging, workspace);
       await writeFile(join(staging, receiptPath), receipt, { flag: "wx" });
       await rename(staging, target);
       console.log("Installed: " + target);

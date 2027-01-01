@@ -5,10 +5,10 @@ import { Link, useSearchParams } from "react-router";
 import type { RosterDraft, Tournament } from "../shared/tournament-roster.ts";
 import { rosterSchema } from "../shared/tournament-roster.ts";
 import { api } from "./api.ts";
-import { ActionButton, InputField, SteamIdField } from "./components/controls.tsx";
+import { ActionButton, InputField } from "./components/controls.tsx";
 import { useTournaments } from "./use-tournaments.ts";
 
-const emptyRoster: RosterDraft = { name: "", participants: [], accounts: [] };
+const emptyRoster: RosterDraft = { name: "", participants: [] };
 const tournamentApi = api.api.tournaments;
 
 function RosterEditor({
@@ -19,12 +19,30 @@ function RosterEditor({
   onSaved: (tournament: Tournament) => void;
 }) {
   const [draft, setDraft] = useState<RosterDraft>(() =>
-    saved
-      ? { name: saved.name, participants: saved.participants, accounts: saved.accounts }
-      : emptyRoster,
+    saved ? { name: saved.name, participants: saved.participants } : emptyRoster,
   );
-  const [pending, setPending] = useState(false);
+  const [pending, setPending] = useState<"save" | "duplicate">();
   const [message, setMessage] = useState("");
+
+  async function duplicate() {
+    if (!saved || pending) return;
+    setPending("duplicate");
+    setMessage("");
+    try {
+      const response = await tournamentApi[":id"].duplicate.$post({
+        param: { id: String(saved.id) },
+      });
+      const body = await response.json();
+      if (response.ok && "tournament" in body) onSaved(body.tournament);
+      else setMessage(("error" in body && body.error) || "Could not duplicate this tournament.");
+    } catch {
+      setMessage(
+        "Could not duplicate the tournament. Check the local Hono server before retrying.",
+      );
+    } finally {
+      setPending(undefined);
+    }
+  }
 
   async function save(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -34,7 +52,7 @@ function RosterEditor({
       return;
     }
     if (pending) return;
-    setPending(true);
+    setPending("save");
     setMessage("");
     try {
       const response = saved
@@ -49,11 +67,15 @@ function RosterEditor({
         setDraft({
           name: tournament.name,
           participants: tournament.participants,
-          accounts: tournament.accounts,
         });
         setMessage("Roster saved.");
         onSaved(tournament);
         return;
+      }
+      if ("tournament" in body) {
+        const { tournament } = body;
+        setDraft({ ...draft, participants: tournament.participants });
+        onSaved(tournament);
       }
       setMessage(("error" in body && body.error) || "Could not save this roster.");
     } catch {
@@ -61,13 +83,14 @@ function RosterEditor({
         "Could not save the roster. Your edits are still here; check the local Hono server before retrying.",
       );
     } finally {
-      setPending(false);
+      setPending(undefined);
     }
   }
 
   return (
     <form className="roster-editor" onSubmit={save} method="post" action="/api/tournaments">
-      <fieldset disabled={pending}>
+      <fieldset disabled={!!pending}>
+        <legend className="sr-only">Tournament roster</legend>
         <section className="panel" aria-labelledby="tournament-details">
           <h2 id="tournament-details">{saved ? "Tournament details" : "New tournament"}</h2>
           <InputField
@@ -78,125 +101,85 @@ function RosterEditor({
             maxLength={80}
             onChange={(event) => setDraft({ ...draft, name: event.target.value })}
           />
+          {saved && (
+            <div className="roster-copy">
+              <ActionButton aria-describedby="tournament-copy-description" onClick={duplicate}>
+                {pending === "duplicate" ? "Duplicating…" : "Duplicate tournament"}
+              </ActionButton>
+              <p id="tournament-copy-description">
+                Copy the saved participants without the bracket or results.
+              </p>
+            </div>
+          )}
         </section>
 
         <section className="panel" aria-labelledby="tournament-participants">
           <h2 id="tournament-participants">
             Participants <span className="roster-count">{draft.participants.length}</span>
           </h2>
-          {draft.participants.length === 0 && (
-            <p>Add everyone who will play. They don’t need individual Steam accounts.</p>
+          {saved?.participantsLocked ? (
+            <>
+              <p>
+                The bracket has been generated. Duplicate this tournament to change participants.
+              </p>
+              <ol className="locked-roster">
+                {saved.participants.map(({ id, name }) => (
+                  <li key={id}>{name}</li>
+                ))}
+              </ol>
+            </>
+          ) : (
+            <>
+              {draft.participants.length === 0 && (
+                <p>Add everyone who will play. They don’t need individual Steam accounts.</p>
+              )}
+              {draft.participants.map((participant, index) => (
+                <div className="roster-row" key={participant.id}>
+                  <InputField
+                    label={"Participant " + (index + 1)}
+                    name={"participant-" + participant.id}
+                    value={participant.name}
+                    required
+                    maxLength={64}
+                    onChange={(event) => {
+                      const name = event.target.value;
+                      setDraft({
+                        ...draft,
+                        participants: draft.participants.map((item) =>
+                          item.id === participant.id ? { ...item, name } : item,
+                        ),
+                      });
+                    }}
+                  />
+                  <ActionButton
+                    aria-label={"Remove participant " + (participant.name || String(index + 1))}
+                    onClick={() =>
+                      setDraft({
+                        ...draft,
+                        participants: draft.participants.filter(({ id }) => id !== participant.id),
+                      })
+                    }
+                  >
+                    Remove
+                  </ActionButton>
+                </div>
+              ))}
+              <ActionButton
+                onClick={() =>
+                  setDraft({
+                    ...draft,
+                    participants: [...draft.participants, { id: crypto.randomUUID(), name: "" }],
+                  })
+                }
+              >
+                Add participant
+              </ActionButton>
+            </>
           )}
-          {draft.participants.map((participant, index) => (
-            <div className="roster-row" key={participant.id}>
-              <InputField
-                label={"Participant " + (index + 1)}
-                name={"participant-" + participant.id}
-                value={participant.name}
-                required
-                maxLength={64}
-                onChange={(event) => {
-                  const name = event.target.value;
-                  setDraft({
-                    ...draft,
-                    participants: draft.participants.map((item) =>
-                      item.id === participant.id ? { ...item, name } : item,
-                    ),
-                  });
-                }}
-              />
-              <ActionButton
-                aria-label={"Remove participant " + (participant.name || String(index + 1))}
-                onClick={() =>
-                  setDraft({
-                    ...draft,
-                    participants: draft.participants.filter(({ id }) => id !== participant.id),
-                  })
-                }
-              >
-                Remove
-              </ActionButton>
-            </div>
-          ))}
-          <ActionButton
-            onClick={() =>
-              setDraft({
-                ...draft,
-                participants: [...draft.participants, { id: crypto.randomUUID(), name: "" }],
-              })
-            }
-          >
-            Add participant
-          </ActionButton>
-        </section>
-
-        <section className="panel" aria-labelledby="tournament-accounts">
-          <h2 id="tournament-accounts">
-            Steam accounts <span className="roster-count">{draft.accounts.length}</span>
-          </h2>
-          <p>
-            Register each shared account once, then assign it to a participant for a match. Only a
-            label and SteamID64 are needed.
-          </p>
-          {draft.accounts.map((account, index) => (
-            <div className="roster-row roster-account" key={account.id}>
-              <InputField
-                label={"Account " + (index + 1) + " label"}
-                name={"account-" + account.id}
-                value={account.name}
-                required
-                maxLength={80}
-                onChange={(event) => {
-                  const name = event.target.value;
-                  setDraft({
-                    ...draft,
-                    accounts: draft.accounts.map((item) =>
-                      item.id === account.id ? { ...item, name } : item,
-                    ),
-                  });
-                }}
-              />
-              <SteamIdField
-                label={"Account " + (index + 1) + " SteamID64"}
-                name={"steam-" + account.id}
-                value={account.steamId}
-                onChange={(event) => {
-                  const steamId = event.target.value;
-                  setDraft({
-                    ...draft,
-                    accounts: draft.accounts.map((item) =>
-                      item.id === account.id ? { ...item, steamId } : item,
-                    ),
-                  });
-                }}
-              />
-              <ActionButton
-                aria-label={"Remove account " + (account.name || String(index + 1))}
-                onClick={() =>
-                  setDraft({
-                    ...draft,
-                    accounts: draft.accounts.filter(({ id }) => id !== account.id),
-                  })
-                }
-              >
-                Remove
-              </ActionButton>
-            </div>
-          ))}
-          <ActionButton
-            onClick={() =>
-              setDraft({
-                ...draft,
-                accounts: [...draft.accounts, { id: crypto.randomUUID(), name: "", steamId: "" }],
-              })
-            }
-          >
-            Add Steam account
-          </ActionButton>
         </section>
         <div className="roster-actions">
           <ActionButton type="submit" variant="primary">
-            {pending ? "Saving…" : "Save roster"}
+            {pending === "save" ? "Saving…" : "Save roster"}
           </ActionButton>
           {saved && (
             <>
@@ -238,6 +221,7 @@ export function TournamentRoster() {
               </li>
             ))}
           </ul>
+          <Link to="/steam-accounts">Manage shared Steam accounts</Link>
         </aside>
         {failed && <p>Could not load tournaments from the local Hono server.</p>}
         {!failed && !tournaments && <output>Loading tournaments…</output>}
@@ -250,7 +234,7 @@ export function TournamentRoster() {
               saved={saved}
               onSaved={(tournament) => {
                 remember(tournament);
-                if (!saved) setParams({ tournament: String(tournament.id) });
+                if (saved?.id !== tournament.id) setParams({ tournament: String(tournament.id) });
               }}
             />
           ))}

@@ -26,6 +26,7 @@ test("renders a direct overlay URL without organizer controls", () => {
 test("renders the match editor with map, player, JSON and startup controls", () => {
   const page = renderRoute("/match");
   expect(page).toContain("<h1>Configure match</h1>");
+  expect(page).toContain("Rounds to win (per map)");
   expect(page).toContain("Map 1");
   expect(page).toContain("Player 1 SteamID64");
   expect(page).toContain("Load match JSON");

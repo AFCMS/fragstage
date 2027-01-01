@@ -36,6 +36,13 @@ export function createTournamentRoutes(store: ReturnType<typeof createTournament
       }),
       (c) => c.json({ tournament: store.create(c.req.valid("json")) }, 201),
     )
+    .post("/:id/duplicate", (c) => {
+      const id = Number(c.req.param("id"));
+      const tournament = Number.isSafeInteger(id) && id > 0 ? store.duplicate(id) : undefined;
+      return tournament
+        ? c.json({ tournament }, 201)
+        : c.json({ error: "Tournament not found." }, 404);
+    })
     .put(
       "/:id",
       rosterLimit,
@@ -52,6 +59,15 @@ export function createTournamentRoutes(store: ReturnType<typeof createTournament
         const { revision, roster } = c.req.valid("json");
         const result = store.update(id, revision, roster);
         if (result.status === "saved") return c.json({ tournament: result.tournament });
+        if (result.status === "locked")
+          return c.json(
+            {
+              error:
+                "Participants are locked after bracket generation. Duplicate the tournament to change the lineup.",
+              tournament: result.tournament,
+            },
+            409,
+          );
         if (result.status === "conflict") {
           return c.json(
             {

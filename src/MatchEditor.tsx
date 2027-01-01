@@ -1,21 +1,22 @@
 import type { InferResponseType } from "hono/client";
 import type { ChangeEvent, SubmitEvent } from "react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router";
 
 import type { MatchConfig } from "../scripts/match-config.ts";
-import { matchSchema, steamId64 } from "../scripts/match-config.ts";
+import {
+  defaultRoundsToWin,
+  matchSchema,
+  maxRoundsToWin,
+  steamId64,
+} from "../scripts/match-config.ts";
+import type { SteamAccount, SteamSettings } from "../shared/steam-accounts.ts";
 import type { Tournament } from "../shared/tournament-roster.ts";
 import { api } from "./api.ts";
-import {
-  ActionButton,
-  AutocompleteField,
-  InputField,
-  SelectField,
-  SteamIdField,
-} from "./components/controls.tsx";
+import { ActionButton, InputField, SelectField, SteamIdField } from "./components/controls.tsx";
 import { useBracket } from "./use-bracket.ts";
 import { useBuilds } from "./use-builds.ts";
+import { useSteamSettings } from "./use-steam-settings.ts";
 import { useTournaments } from "./use-tournaments.ts";
 
 const sessionApi = api.api.cs2.session;
@@ -43,6 +44,7 @@ const fallbackMaps = [
 const initialMatch: MatchConfig = {
   id: 1,
   mode: "wingman",
+  roundsToWin: defaultRoundsToWin.wingman,
   teams: [
     { name: "Team 1", players: [{ alias: "", steamId: "" }] },
     { name: "Team 2", players: [{ alias: "", steamId: "" }] },
@@ -56,6 +58,9 @@ const phases: Record<Session["phase"], string> = {
   running: "Match ready",
   between: "Server is running. Load the next match.",
   loading: "Loading the next match…",
+  checking: "Checking MatchZy…",
+  blocked: "Another match is loaded",
+  canceling: "Canceling the match…",
   stopping: "Stopping CS2…",
   failed: "CS2 could not run this match",
 };
@@ -64,30 +69,49 @@ function stationKey(tournamentId: number) {
   return "fragstage.stations." + tournamentId;
 }
 
-function withStationAccounts(match: MatchConfig, pairing?: Pairing): MatchConfig {
-  if (!pairing) return match;
+function readStations(pairing?: Pairing) {
+  if (!pairing) return;
   try {
     const stored: unknown = JSON.parse(
       sessionStorage.getItem(stationKey(pairing.tournamentId)) ?? "null",
     );
-    if (
-      Array.isArray(stored) &&
-      stored.length === 2 &&
-      stored.every((id) => steamId64.safeParse(id).success)
-    ) {
-      const [first, second] = match.teams;
-      return {
-        ...match,
-        teams: [
-          { ...first, players: [{ ...first.players[0]!, steamId: String(stored[0]) }] },
-          { ...second, players: [{ ...second.players[0]!, steamId: String(stored[1]) }] },
-        ],
-      };
+    const saved = Array.isArray(stored) ? { revision: 1, accounts: stored } : stored;
+    if (saved && typeof saved === "object" && "accounts" in saved && "revision" in saved) {
+      const { accounts, revision } = saved;
+      if (Array.isArray(accounts) && accounts.length === 2 && accounts[0] !== accounts[1]) {
+        const first = steamId64.safeParse(accounts[0]);
+        const second = steamId64.safeParse(accounts[1]);
+        if (first.success && second.success && typeof revision === "number") {
+          return { revision, accounts: [first.data, second.data] };
+        }
+      }
     }
   } catch {
-    // The operator can still select accounts when browser storage is unavailable.
+    // The configured defaults still work when browser storage is unavailable.
   }
-  return match;
+}
+
+function withStationAccounts(
+  match: MatchConfig,
+  settings: SteamSettings | undefined,
+  remembered: ReturnType<typeof readStations>,
+): MatchConfig {
+  const defaults =
+    remembered && (!settings || remembered.revision === settings.revision)
+      ? remembered.accounts
+      : settings?.defaults.map(
+          (id) => settings.accounts.find((account) => account.id === id)?.steamId,
+        );
+  if (!defaults?.some(Boolean)) return match;
+
+  function withStation(team: Team, steamId?: string): Team {
+    if (!steamId || !team.players[0]) return team;
+    return { ...team, players: [{ ...team.players[0], steamId }, ...team.players.slice(1)] };
+  }
+  return {
+    ...match,
+    teams: [withStation(match.teams[0], defaults[0]), withStation(match.teams[1], defaults[1])],
+  };
 }
 
 function useSession(pending: boolean) {
@@ -155,6 +179,7 @@ function TeamEditor({
   team,
   number,
   tournament,
+  accounts,
   lineup,
   fixedPlayers,
   onChange,
@@ -162,6 +187,7 @@ function TeamEditor({
   team: Team;
   number: number;
   tournament?: Tournament;
+  accounts?: SteamAccount[];
   lineup: Team["players"];
   fixedPlayers: boolean;
   onChange: (value: Team) => void;
@@ -213,14 +239,14 @@ function TeamEditor({
                 onChange={(event) => updatePlayer(index, "alias", event.target.value)}
               />
             )}
-            {tournament?.accounts.length ? (
+            {accounts?.length ? (
               <SelectField
                 label={label + " Steam account"}
                 name={"steam-" + suffix}
                 value={player.steamId || null}
                 placeholder="Choose an account"
                 options={lineupOptions(
-                  tournament.accounts.map(({ name, steamId }) => ({
+                  accounts.map(({ name, steamId }) => ({
                     value: steamId,
                     label: name + " · " + steamId.slice(-4),
                   })),
@@ -289,6 +315,7 @@ function BracketMatchEditor({ tournamentId, matchId }: { tournamentId: number; m
       initial={{
         id: match.gameId,
         mode: "wingman",
+        roundsToWin: defaultRoundsToWin.wingman,
         teams: [team(first.name), team(second.name)],
         maps: wingmanMaps
           .filter((name) => name !== "de_cbble")
@@ -300,10 +327,21 @@ function BracketMatchEditor({ tournamentId, matchId }: { tournamentId: number; m
 }
 
 function MatchEditorForm({ initial, pairing }: { initial: MatchConfig; pairing?: Pairing }) {
-  const [match, setMatch] = useState(() => withStationAccounts(initial, pairing));
+  const [draft, setMatch] = useState(initial);
+  const [remembered] = useState(() => readStations(pairing));
+  const [accountsEdited, setAccountsEdited] = useState(false);
+  const [manualAccounts, setManualAccounts] = useState(false);
+  const { settings, failed: settingsFailed } = useSteamSettings();
+  const match =
+    accountsEdited || (!settings && !settingsFailed)
+      ? draft
+      : withStationAccounts(draft, settings, remembered);
+  const accounts = manualAccounts ? undefined : settings?.accounts;
   const [buildId, setBuildId] = useState("");
   const [pending, setPending] = useState(false);
   const [feedback, setFeedback] = useState("");
+  const [cancelTarget, setCancelTarget] = useState<Session["cancelTarget"]>();
+  const cancelDialog = useRef<HTMLDialogElement>(null);
   const { builds, failed: buildsFailed } = useBuilds();
   const [params, setParams] = useSearchParams();
   const { tournaments, failed: tournamentsFailed } = useTournaments();
@@ -313,22 +351,18 @@ function MatchEditorForm({ initial, pairing }: { initial: MatchConfig; pairing?:
   const { session, setSession, offline } = useSession(pending);
   const phase = session?.phase;
   const between = phase === "between";
-  const active =
-    phase === "starting" ||
-    phase === "loading" ||
-    phase === "running" ||
-    between ||
-    phase === "stopping";
+  const active = phase !== undefined && phase !== "idle" && phase !== "failed";
   const selectedBuild = active ? session?.buildId : buildId;
   const build = selectedBuild ? builds?.find(({ id }) => id === selectedBuild) : builds?.[0];
   const mapNames = build?.maps ?? fallbackMaps;
-  const suggestions =
+  const availableMaps =
     match.mode === "wingman"
       ? [
           ...wingmanMaps.filter((name) => mapNames.includes(name)),
           ...mapNames.filter((name) => !wingmanMaps.includes(name)),
         ]
       : mapNames;
+  const mapOptions = availableMaps.map((name) => ({ value: name, label: name }));
 
   function readConfig(value: unknown) {
     const parsed = matchSchema.safeParse(value);
@@ -380,6 +414,7 @@ function MatchEditorForm({ initial, pairing }: { initial: MatchConfig; pairing?:
     try {
       const config = readConfig(JSON.parse(await file.text()));
       if (!config) return;
+      setAccountsEdited(true);
       setMatch(config);
       setFeedback("Match JSON loaded. Review it before starting CS2.");
     } catch {
@@ -389,7 +424,7 @@ function MatchEditorForm({ initial, pairing }: { initial: MatchConfig; pairing?:
 
   function changeMapCount(count: number) {
     const maps = match.maps.slice(0, count);
-    for (const name of suggestions) {
+    for (const name of availableMaps) {
       if (maps.length >= count) break;
       if (!maps.some((map) => map.name === name)) maps.push({ name, firstTeamSide: "ct" });
     }
@@ -412,6 +447,13 @@ function MatchEditorForm({ initial, pairing }: { initial: MatchConfig; pairing?:
     setMatch({ ...match, maps });
   }
 
+  function editTeam(slot: 0 | 1, team: Team) {
+    if (team.players[0]?.steamId !== match.teams[slot].players[0]?.steamId) setAccountsEdited(true);
+    const teams: MatchConfig["teams"] = [...match.teams];
+    teams[slot] = team;
+    setMatch({ ...match, teams });
+  }
+
   async function start(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
     if (pending || (active && !between)) return;
@@ -429,7 +471,10 @@ function MatchEditorForm({ initial, pairing }: { initial: MatchConfig; pairing?:
           try {
             sessionStorage.setItem(
               stationKey(pairing.tournamentId),
-              JSON.stringify(config.teams.map(({ players }) => players[0]!.steamId)),
+              JSON.stringify({
+                revision: settings?.revision ?? remembered?.revision ?? 1,
+                accounts: config.teams.map(({ players }) => players[0]!.steamId),
+              }),
             );
           } catch {
             // Remembering stations is optional; the match has already been accepted.
@@ -456,6 +501,24 @@ function MatchEditorForm({ initial, pairing }: { initial: MatchConfig; pairing?:
       setSession(await response.json());
     } catch {
       setFeedback("Could not request CS2 shutdown. Check that the local Hono server is running.");
+    } finally {
+      setPending(false);
+    }
+  }
+
+  async function cancelMatch(key: string) {
+    if (pending) return;
+    setPending(true);
+    setFeedback("");
+    try {
+      const response = await sessionApi.cancel.$post({ json: { key } });
+      if (response.status === 202) setSession(await response.json());
+      else {
+        const body: { error?: string } = await response.json();
+        setFeedback(body.error ?? "Could not cancel the match.");
+      }
+    } catch {
+      setFeedback("Could not request cancellation. Check that the local Hono server is running.");
     } finally {
       setPending(false);
     }
@@ -495,7 +558,16 @@ function MatchEditorForm({ initial, pairing }: { initial: MatchConfig; pairing?:
                   { value: "wingman", label: "Wingman" },
                   { value: "competitive", label: "Competitive" },
                 ]}
-                onChange={(mode) => setMatch({ ...match, mode })}
+                onChange={(mode) =>
+                  setMatch({
+                    ...match,
+                    mode,
+                    roundsToWin:
+                      match.roundsToWin === defaultRoundsToWin[match.mode]
+                        ? defaultRoundsToWin[mode]
+                        : match.roundsToWin,
+                  })
+                }
               />
               <SelectField
                 label="Players per team"
@@ -522,6 +594,19 @@ function MatchEditorForm({ initial, pairing }: { initial: MatchConfig; pairing?:
                 options={[1, 3, 5].map((value) => ({ value, label: "Best of " + value }))}
                 onChange={changeMapCount}
               />
+              <InputField
+                label="Rounds to win (per map)"
+                type="number"
+                name="rounds-to-win"
+                min={1}
+                max={maxRoundsToWin}
+                step={1}
+                required
+                value={Number.isNaN(match.roundsToWin) ? "" : match.roundsToWin}
+                onChange={(event) =>
+                  setMatch({ ...match, roundsToWin: event.target.valueAsNumber })
+                }
+              />
             </div>
           </section>
 
@@ -529,11 +614,23 @@ function MatchEditorForm({ initial, pairing }: { initial: MatchConfig; pairing?:
             <h2 id="maps-heading">Maps</h2>
             {match.maps.map((map, index) => (
               <div className="match-map" key={index}>
-                <AutocompleteField
+                <SelectField
                   label={"Map " + (index + 1)}
                   name={"map-" + index}
-                  options={suggestions}
-                  value={map.name}
+                  value={map.name || null}
+                  placeholder="Choose a map"
+                  options={
+                    map.name && !availableMaps.includes(map.name)
+                      ? [
+                          {
+                            value: map.name,
+                            label: build ? map.name + " (not installed)" : map.name,
+                            disabled: !!build,
+                          },
+                          ...mapOptions,
+                        ]
+                      : mapOptions
+                  }
                   onChange={(name) => editMap(index, { name })}
                 />
                 <SelectField<"ct" | "t">
@@ -585,22 +682,35 @@ function MatchEditorForm({ initial, pairing }: { initial: MatchConfig; pairing?:
             {tournamentId && tournaments && !tournament && (
               <p>This tournament wasn’t found. Select another roster or use manual entry.</p>
             )}
+            <div className="match-account-actions">
+              <Link to="/steam-accounts">Manage Steam accounts</Link>
+              {!!settings?.accounts.length && (
+                <ActionButton onClick={() => setManualAccounts(!manualAccounts)}>
+                  {manualAccounts ? "Use saved Steam accounts" : "Enter SteamIDs manually"}
+                </ActionButton>
+              )}
+            </div>
+            {settingsFailed && (
+              <p>Could not load shared Steam accounts. You can enter SteamIDs manually.</p>
+            )}
             <div className="match-teams">
               <TeamEditor
                 team={match.teams[0]}
                 number={1}
                 tournament={tournament}
+                accounts={accounts}
                 lineup={lineup}
                 fixedPlayers={!!pairing}
-                onChange={(team) => setMatch({ ...match, teams: [team, match.teams[1]] })}
+                onChange={(team) => editTeam(0, team)}
               />
               <TeamEditor
                 team={match.teams[1]}
                 number={2}
                 tournament={tournament}
+                accounts={accounts}
                 lineup={lineup}
                 fixedPlayers={!!pairing}
-                onChange={(team) => setMatch({ ...match, teams: [match.teams[0], team] })}
+                onChange={(team) => editTeam(1, team)}
               />
             </div>
           </section>
@@ -660,8 +770,19 @@ function MatchEditorForm({ initial, pairing }: { initial: MatchConfig; pairing?:
                 variant="primary"
                 disabled={!build || pending || (active && !between) || offline || !session}
               >
-                {between ? "Load next match" : "Start CS2"}
+                {active ? "Load next match" : "Start CS2"}
               </ActionButton>
+              {session?.cancelTarget && (
+                <ActionButton
+                  disabled={pending || offline}
+                  onClick={() => {
+                    setCancelTarget(session.cancelTarget);
+                    cancelDialog.current?.showModal();
+                  }}
+                >
+                  Cancel match
+                </ActionButton>
+              )}
               <ActionButton
                 onClick={() => {
                   void stop();
@@ -688,6 +809,31 @@ function MatchEditorForm({ initial, pairing }: { initial: MatchConfig; pairing?:
           {feedback && <output className="match-feedback">{feedback}</output>}
         </aside>
       </form>
+      <dialog
+        ref={cancelDialog}
+        className="match-cancel-dialog"
+        aria-labelledby="match-cancel-title"
+        aria-describedby="match-cancel-description"
+        onClose={(event) => {
+          if (event.currentTarget.returnValue === "cancel-match" && cancelTarget)
+            void cancelMatch(cancelTarget.key);
+          event.currentTarget.returnValue = "";
+          setCancelTarget(undefined);
+        }}
+      >
+        <h2 id="match-cancel-title">Cancel match {cancelTarget?.matchId}?</h2>
+        <p id="match-cancel-description">
+          This abandons the current match without awarding a winner. The CS2 server stays running.
+        </p>
+        <form method="dialog" className="match-actions">
+          <ActionButton type="submit" value="keep">
+            Keep match
+          </ActionButton>
+          <ActionButton type="submit" value="cancel-match" variant="primary">
+            Cancel match
+          </ActionButton>
+        </form>
+      </dialog>
     </>
   );
 }

@@ -32,6 +32,10 @@ export function launchCs2(
       "--conflict-exit-code",
       String(buildInUseExitCode),
       join(game, ".fragstage-server.lock"),
+      // A pipe otherwise buffers status and match confirmations when console output is quiet.
+      "stdbuf",
+      "-oL",
+      "-eL",
       join(game, "cs2.sh"),
       "-dedicated",
       "-console",

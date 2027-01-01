@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -14,6 +15,28 @@ const defaultDatabase = fileURLToPath(
     import.meta.url,
   ),
 );
+const tournamentColumns = `id, revision, roster,
+  EXISTS (SELECT 1 FROM tournament_brackets WHERE tournament_id = tournaments.id) AS participants_locked`;
+
+function importSteamAccounts(db: DatabaseSync) {
+  if (db.prepare("SELECT id FROM steam_settings WHERE id = 1").get()) return;
+
+  const accounts = new Map<string, SteamAccount>();
+  for (const { roster } of db
+    .prepare("SELECT roster FROM tournaments ORDER BY id DESC")
+    .iterate()) {
+    const saved = JSON.parse(String(roster)) as { accounts?: unknown[] };
+    for (const entry of saved.accounts ?? []) {
+      const { success, data } = steamAccountSchema.safeParse(entry);
+      if (success && !accounts.has(data.steamId))
+        accounts.set(data.steamId, { ...data, id: randomUUID() });
+    }
+  }
+  const settings: SteamSettingsDraft = { accounts: [...accounts.values()], defaults: [null, null] };
+  db.prepare("INSERT OR IGNORE INTO steam_settings (id, revision, settings) VALUES (1, 1, ?)").run(
+    JSON.stringify(settings),
+  );
+}
 
 export function createTournamentStore(
   path = process.env.FRAGSTAGE_TOURNAMENT_DB || defaultDatabase,
@@ -39,7 +62,13 @@ export function createTournamentStore(
           node_id INTEGER NOT NULL,
           UNIQUE (tournament_id, node_id)
         ) STRICT;
+        CREATE TABLE IF NOT EXISTS steam_settings (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          revision INTEGER NOT NULL,
+          settings TEXT NOT NULL
+        ) STRICT;
       `);
+      importSteamAccounts(opened);
     } catch (error) {
       opened.close();
       throw error;
@@ -49,46 +78,85 @@ export function createTournamentStore(
   }
 
   function readTournament(row: Record<string, unknown>): Tournament {
+    const { name, participants } = JSON.parse(String(row.roster)) as RosterDraft;
     return {
-      ...rosterSchema.parse(JSON.parse(String(row.roster))),
+      ...rosterSchema.parse({ name, participants }),
       id: Number(row.id),
       revision: Number(row.revision),
+      participantsLocked: Boolean(row.participants_locked),
     };
+  }
+
+  function get(id: number) {
+    const row = database()
+      .prepare(`SELECT ${tournamentColumns} FROM tournaments WHERE id = ?`)
+      .get(id);
+    return row && readTournament(row);
+  }
+
+  function create(roster: RosterDraft): Tournament {
+    const { lastInsertRowid } = database()
+      .prepare("INSERT INTO tournaments (revision, roster) VALUES (1, ?)")
+      .run(JSON.stringify(roster));
+    return { ...roster, id: Number(lastInsertRowid), revision: 1, participantsLocked: false };
   }
 
   return {
     list(): Tournament[] {
       return database()
-        .prepare("SELECT id, revision, roster FROM tournaments ORDER BY id DESC")
+        .prepare(`SELECT ${tournamentColumns} FROM tournaments ORDER BY id DESC`)
         .all()
         .map(readTournament);
     },
-    get(id: number) {
-      const row = database()
-        .prepare("SELECT id, revision, roster FROM tournaments WHERE id = ?")
-        .get(id);
-      return row && readTournament(row);
-    },
-    create(roster: RosterDraft): Tournament {
-      const { lastInsertRowid } = database()
-        .prepare("INSERT INTO tournaments (revision, roster) VALUES (1, ?)")
-        .run(JSON.stringify(roster));
-      return { ...roster, id: Number(lastInsertRowid), revision: 1 };
+    get,
+    create,
+    duplicate(id: number) {
+      const tournament = get(id);
+      if (!tournament) return;
+      const suffix = " (copy)";
+      return create({
+        name: tournament.name.slice(0, 80 - suffix.length).trimEnd() + suffix,
+        participants: tournament.participants,
+      });
     },
     update(id: number, revision: number, roster: RosterDraft) {
-      const db = database();
-      const { changes } = db
-        .prepare(
-          "UPDATE tournaments SET roster = ?, revision = revision + 1 WHERE id = ? AND revision = ?",
-        )
-        .run(JSON.stringify(roster), id, revision);
-      if (changes)
-        return { status: "saved" as const, tournament: { ...roster, id, revision: revision + 1 } };
+      const current = get(id);
+      if (!current) return { status: "missing" as const };
+      if (current.revision !== revision) return { status: "conflict" as const };
+      const participantsChanged =
+        JSON.stringify(roster.participants) !== JSON.stringify(current.participants);
+      // Generation can happen between the read and the write without changing the roster revision.
+      const row = database()
+        .prepare(`
+          UPDATE tournaments SET roster = ?, revision = revision + 1
+          WHERE id = ? AND revision = ? AND (
+            ? = 0 OR NOT EXISTS (SELECT 1 FROM tournament_brackets WHERE tournament_id = ?)
+          )
+          RETURNING ${tournamentColumns}
+        `)
+        .get(JSON.stringify(roster), id, revision, Number(participantsChanged), id);
+      if (row) return { status: "saved" as const, tournament: readTournament(row) };
+      const latest = get(id);
+      if (participantsChanged && latest?.participantsLocked)
+        return { status: "locked" as const, tournament: latest };
+      return { status: "conflict" as const };
+    },
+    readSteamSettings(): SteamSettings {
+      const row = database()
+        .prepare("SELECT revision, settings FROM steam_settings WHERE id = 1")
+        .get()!;
       return {
-        status: db.prepare("SELECT id FROM tournaments WHERE id = ?").get(id)
-          ? ("conflict" as const)
-          : ("missing" as const),
+        ...steamSettingsSchema.parse(JSON.parse(String(row.settings))),
+        revision: Number(row.revision),
       };
+    },
+    saveSteamSettings(revision: number, settings: SteamSettingsDraft): SteamSettings | undefined {
+      const { changes } = database()
+        .prepare(
+          "UPDATE steam_settings SET settings = ?, revision = revision + 1 WHERE id = 1 AND revision = ?",
+        )
+        .run(JSON.stringify(settings), revision);
+      if (changes) return { ...settings, revision: revision + 1 };
     },
     readBracket(tournamentId: number) {
       const db = database();
@@ -149,3 +217,5 @@ export function createTournamentStore(
     },
   };
 }
+import type { SteamAccount, SteamSettings, SteamSettingsDraft } from "../shared/steam-accounts.ts";
+import { steamAccountSchema, steamSettingsSchema } from "../shared/steam-accounts.ts";

@@ -1,6 +1,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 
 import { afterEach, beforeEach, expect, test } from "vitest";
 
@@ -10,6 +11,7 @@ import { createTournamentStore } from "./tournament-store.ts";
 
 const origin = "http://localhost:5173";
 const endpoint = origin + "/api/tournaments";
+const steamEndpoint = origin + "/api/steam-accounts";
 const roster = {
   name: "Family cup",
   participants: [
@@ -17,11 +19,11 @@ const roster = {
     { id: "00000000-0000-4000-8000-000000000002", name: "Morgan" },
     { id: "00000000-0000-4000-8000-000000000003", name: "Sam" },
   ],
-  accounts: [
-    { id: "00000000-0000-4000-8000-000000000004", name: "Room 1", steamId: "76561202255233023" },
-    { id: "00000000-0000-4000-8000-000000000005", name: "Room 2", steamId: "76561202255233022" },
-  ],
 };
+const accounts = [
+  { id: "00000000-0000-4000-8000-000000000004", name: "Room 1", steamId: "76561202255233023" },
+  { id: "00000000-0000-4000-8000-000000000005", name: "Room 2", steamId: "76561202255233022" },
+];
 
 let directory: string;
 let store: ReturnType<typeof createTournamentStore>;
@@ -46,14 +48,16 @@ function write(method: "POST" | "PUT", url: string, value: unknown, from = origi
   });
 }
 
-test("saves all participants separately from accounts across database restarts", async () => {
+test("saves all participants across database restarts", async () => {
   const created = await write("POST", endpoint, roster);
   expect(created.status).toBe(201);
   store.close();
   store = createTournamentStore(join(directory, "tournaments.sqlite3"));
   app = createApp(directory, undefined, undefined, store);
   const listed = await app.request(endpoint);
-  expect(await listed.json()).toEqual({ tournaments: [{ ...roster, id: 1, revision: 1 }] });
+  expect(await listed.json()).toEqual({
+    tournaments: [{ ...roster, id: 1, revision: 1, participantsLocked: false }],
+  });
 });
 
 test("updates one roster without overwriting a concurrent edit or another tournament", async () => {
@@ -66,20 +70,71 @@ test("updates one roster without overwriting a concurrent edit or another tourna
   expect((await write("PUT", endpoint + "/1", edit)).status).toBe(200);
   expect((await write("PUT", endpoint + "/1", edit)).status).toBe(409);
   expect(store.list()).toEqual([
-    { ...roster, name: "Next cup", id: 2, revision: 1 },
-    { ...edit.roster, id: 1, revision: 2 },
+    { ...roster, name: "Next cup", id: 2, revision: 1, participantsLocked: false },
+    { ...edit.roster, id: 1, revision: 2, participantsLocked: false },
   ]);
 });
 
-test("rejects duplicate Steam accounts and non-local roster access", async () => {
+test("validates shared Steam settings and keeps them independent from tournaments", async () => {
   expect((await write("POST", endpoint, roster, "https://example.test")).status).toBe(403);
   expect((await app.request("https://example.test/api/tournaments")).status).toBe(403);
-  const duplicate = { ...roster.accounts[0]!, id: "00000000-0000-4000-8000-000000000006" };
+  expect((await app.request("https://example.test/api/steam-accounts")).status).toBe(403);
+  const [first, second] = accounts;
+  const defaults = [first!.id, second!.id];
+  const extraId = "00000000-0000-4000-8000-000000000006";
+  const duplicate = { ...first, id: extraId };
+  const save = (settings: unknown, revision = 1, from = origin) =>
+    write("PUT", steamEndpoint, { revision, settings }, from);
+  expect((await save({ accounts: [...accounts, duplicate], defaults })).status).toBe(400);
+  expect((await save({ accounts, defaults: [first!.id, first!.id] })).status).toBe(400);
+  expect((await save({ accounts, defaults: [extraId, null] })).status).toBe(400);
+  expect((await save({ accounts, defaults }, 1, "https://example.test")).status).toBe(403);
+  expect((await save({ accounts, defaults })).status).toBe(200);
+  expect((await save({ accounts: [], defaults: [null, null] })).status).toBe(409);
+  expect((await write("POST", endpoint, roster)).status).toBe(201);
+  store.close();
+  store = createTournamentStore(join(directory, "tournaments.sqlite3"));
+  app = createApp(directory, undefined, undefined, store);
+  expect(store.get(1)).toMatchObject({ revision: 1, participants: roster.participants });
+  expect(await (await app.request(steamEndpoint)).json()).toEqual({
+    settings: { accounts, defaults, revision: 2 },
+  });
+});
+
+test("imports old tournament accounts once, without reintroducing removed accounts", async () => {
+  const db = new DatabaseSync(join(directory, "tournaments.sqlite3"));
+  db.exec(
+    "CREATE TABLE tournaments (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL, roster TEXT NOT NULL) STRICT",
+  );
+  const insert = db.prepare("INSERT INTO tournaments (revision, roster) VALUES (1, ?)");
+  insert.run(JSON.stringify({ ...roster, accounts }));
+  insert.run(
+    JSON.stringify({
+      ...roster,
+      name: "Next cup",
+      accounts: [{ ...accounts[0], name: "Latest label" }],
+    }),
+  );
+  db.close();
+  expect(store.get(1)).toEqual({ ...roster, id: 1, revision: 1, participantsLocked: false });
+  expect(store.readSteamSettings()).toMatchObject({
+    revision: 1,
+    defaults: [null, null],
+    accounts: [
+      { name: "Latest label", steamId: accounts[0]!.steamId },
+      { name: "Room 2", steamId: accounts[1]!.steamId },
+    ],
+  });
   expect(
-    (await write("POST", endpoint, { ...roster, accounts: [...roster.accounts, duplicate] }))
-      .status,
-  ).toBe(400);
-  expect(store.list()).toEqual([]);
+    (
+      await write("PUT", steamEndpoint, {
+        revision: 1,
+        settings: { accounts: [], defaults: [null, null] },
+      })
+    ).status,
+  ).toBe(200);
+  store.close();
+  expect(store.readSteamSettings()).toEqual({ accounts: [], defaults: [null, null], revision: 2 });
 });
 
 const bracketUrl = endpoint + "/1/bracket";
@@ -140,6 +195,63 @@ test("validates the roster revision and persists the randomized seed order indep
   store = createTournamentStore(join(directory, "tournaments.sqlite3"));
   app = createApp(directory, undefined, undefined, store);
   expect(await (await app.request(bracketUrl)).json()).toEqual(result);
+});
+
+test("locks a generated roster but duplicates it without the bracket or results", async () => {
+  const { draft, setup } = await seedBracket(2);
+  const response = await write("POST", bracketUrl, setup);
+  expect(response.status).toBe(201);
+  const { bracket } = (await response.json()) as { bracket: TournamentBracket };
+  const match = bracket.rounds[0]!.matches[0]!;
+  expect(
+    (await write("PUT", bracketUrl + "/matches/" + match.id, { revision: 1, scores: [2, 0] }))
+      .status,
+  ).toBe(200);
+  expect(store.get(1)?.participantsLocked).toBe(true);
+
+  const changedParticipants = [...draft.participants, roster.participants[0]!];
+  const locked = await write("PUT", endpoint + "/1", {
+    revision: 1,
+    roster: { ...draft, participants: changedParticipants },
+  });
+  expect(locked.status).toBe(409);
+  expect(await locked.json()).toMatchObject({
+    tournament: { participants: draft.participants, participantsLocked: true },
+  });
+  expect(
+    (
+      await write("PUT", endpoint + "/1", {
+        revision: 1,
+        roster: { ...draft, name: "Renamed cup" },
+      })
+    ).status,
+  ).toBe(200);
+  const copyUrl = endpoint + "/1/duplicate";
+  expect((await write("POST", copyUrl, {}, "https://example.test")).status).toBe(403);
+  expect((await write("POST", endpoint + "/99/duplicate", {})).status).toBe(404);
+  const copied = await write("POST", copyUrl, {});
+  expect(copied.status).toBe(201);
+  expect(await copied.json()).toEqual({
+    tournament: {
+      ...draft,
+      name: "Renamed cup (copy)",
+      id: 2,
+      revision: 1,
+      participantsLocked: false,
+    },
+  });
+  expect(await (await app.request(endpoint + "/2/bracket")).json()).toEqual({ bracket: null });
+  expect(
+    (
+      await write("PUT", endpoint + "/2", {
+        revision: 1,
+        roster: { ...draft, name: "Renamed cup (copy)", participants: changedParticipants },
+      })
+    ).status,
+  ).toBe(200);
+  expect(await (await app.request(bracketUrl)).json()).toMatchObject({
+    bracket: { champion: match.players[0] },
+  });
 });
 
 test("advances the winner, allows corrections before downstream play, and saves the champion", async () => {

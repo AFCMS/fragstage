@@ -1,7 +1,7 @@
 # Fragstage
 
 A self-hosted web app and native CS2 server setup for small tournaments.
-Register participants and shared Steam accounts in a saved tournament roster,
+Save a tournament roster and configure Steam accounts shared across tournaments,
 then generate a single-elimination bracket and start each CS2 match from the
 match editor. MatchZy can fill in bracket scores automatically; live OBS
 integration is not implemented yet.
@@ -9,7 +9,8 @@ integration is not implemented yet.
 ## Provision CS2
 
 Use an ordinary Linux x86-64 user, Node 26, pnpm 12, GNU coreutils, tar, unzip,
-and `flock` (from util-linux).
+`flock` (from util-linux), and a .NET SDK that can build .NET 10 projects
+for the live alias plugin.
 Install the native Linux version of CS2 in Steam. Let Steam finish updating
 before provisioning; no SteamCMD or game download is performed by Fragstage.
 
@@ -54,6 +55,7 @@ illustrative Steam IDs and labels with the actual competitors' assignments:
 {
   "id": 1,
   "mode": "wingman",
+  "roundsToWin": 9,
   "teams": [
     { "name": "Alpha", "players": [{ "steamId": "76561202255233023", "alias": "Alice" }] },
     { "name": "Bravo", "players": [{ "steamId": "76561202255233022", "alias": "Charlie" }] }
@@ -65,6 +67,7 @@ illustrative Steam IDs and labels with the actual competitors' assignments:
 Run `pnpm cs2:match --build /path/to/installed-build --input match.json` and
 enter the printed command in the dedicated server console. This writes a new
 MatchZy config into the clone without overwriting an existing match file.
+If `roundsToWin` is omitted, the game mode's default is used.
 
 **Host result:** Steam Build ID 27459479 started `de_nuke` in Wingman mode
 with the locked plugins and accepted a synthetic one-player-per-side match
@@ -83,20 +86,25 @@ For production, run `pnpm build` then `pnpm start`. Hono listens on
    `/tournaments` on the local Vite origin. Create a tournament and use **Add
    participant** for everyone who will play. Participants do not need their
    own Steam accounts.
-2. Under **Steam accounts**, add each available account once, with a label
-   and its 17-digit SteamID64. Save the roster. Rosters persist in SQLite at
-   `.fragstage/tournaments.sqlite3`; set `FRAGSTAGE_TOURNAMENT_DB` to use
-   another file on the host.
+2. Open **Steam accounts** in the organizer navigation. Add each shared account
+   once with a label and its 17-digit SteamID64. Optionally choose a default
+   account for each station. These settings apply across tournaments, and
+   existing per-tournament Steam accounts are imported on first use. Rosters
+   and settings persist in SQLite at `.fragstage/tournaments.sqlite3`; set
+   `FRAGSTAGE_TOURNAMENT_DB` to use another file on the host.
 3. Use **Open bracket** from the saved tournament. Choose manual seeding
    (move players up or down) or a random draw and pick best of 1, 3 or 5.
    The bracket uses everyone on the roster and gives first-round byes to
    the highest seeds as needed. Generation saves the seeds and series format
-   in SQLite; later roster changes don't alter the draw.
+   in SQLite and locks the participant list. To add or remove participants
+   after a draw, use **Duplicate tournament**. The copy has the saved
+   participants but no bracket or results; the original is unchanged.
 4. On a ready bracket pairing, use **Configure match** to prefill the
-   one-player-per-side lineup and series. For the first pairing, choose the
-   Steam account signed in at each station. The match editor reuses those
-   account selections for the next pairings in the same browser tab. Check
-   which participant is at each station before loading the match.
+   one-player-per-side lineup and series. Check that each player is assigned to
+   the Steam account signed in at their station. You can override the defaults
+   per match. The editor remembers the last assignments for that tournament in
+   the same browser tab; saving new Steam settings resets those remembered defaults
+   for subsequent matches.
 5. Click **Start CS2** for the first pairing and connect the stations once.
    When a series finishes, Fragstage records the maps won from MatchZy's
    result and advances the winner. Open the next pairing, choose its maps
@@ -107,6 +115,11 @@ For production, run `pnpm build` then `pnpm start`. Hono listens on
    a score until a later result depends on it. An automatic score never
    replaces a result already recorded by the organizer.
 
+In **Match format**, set **Rounds to win (per map)** to change the regulation
+win target. The CS2 defaults are 9 in Wingman and 13 in Competitive.
+A regulation tie still uses the server's overtime rules. This setting applies
+to every map in the series and can change when loading the next match.
+
 Choose the build, game mode, maps and starting sides as before. Manual
 entry is still available in the [match editor](http://127.0.0.1:3000/match)
 for standalone matches. **Save match JSON** downloads
@@ -116,13 +129,23 @@ restores it without starting the server.
 MatchZy uses SteamID64 and the configured starting sides to enforce team
 assignments. Selecting the wrong team in CS2 is blocked; players already on
 a team are moved to their assigned side when a match loads on the current map.
-Once the players are at their stations and have joined their sides, each
-types `.ready` in chat. Readiness resets for each new match.
+There is no need to type `.ready` for matches loaded through Fragstage.
+MatchZy starts a countdown (10 seconds by default) once all Steam accounts
+listed in the match have joined their assigned sides. If a player leaves
+during the countdown, it stops until both teams are complete again.
+
+Fragstage refreshes in-game player aliases for already-connected Steam accounts
+when MatchZy confirms the new match. For an older dedicated installation, stop
+CS2 and rerun `pnpm cs2:setup` to add the alias plugin before starting again.
 
 **Load next match** is available after MatchZy clears the previous series and
-requires the same installation and game mode. **Stop CS2** is for ending the
-session, abandoning a match, or changing the build or game mode. Closing Hono
-also stops the server.
+requires the same installation and game mode. If the load is not confirmed,
+Fragstage checks what MatchZy has loaded. If no match is loaded, correct the
+configuration and use **Load next match** again. If the wrong match or map
+is loaded, use **Cancel match** to abandon it without a winner, then load
+the corrected match once MatchZy reports the server is ready. This does not
+restart CS2. **Stop CS2** ends the session or lets you switch the build or
+game mode. Closing Hono also stops the server.
 
 ### Let a computer on your LAN join
 

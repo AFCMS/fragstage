@@ -2,6 +2,7 @@ import { Link, NavLink, Outlet, Route, Routes } from "react-router";
 
 import { Bracket } from "./Bracket.tsx";
 import { MatchEditor } from "./MatchEditor.tsx";
+import { SteamAccounts } from "./SteamAccounts.tsx";
 import { TournamentRoster } from "./TournamentRoster.tsx";
 import { useBuilds } from "./use-builds.ts";
 
@@ -30,6 +31,7 @@ function OrganizerLayout() {
             Dashboard
           </NavLink>
           <NavLink to="/tournaments">Tournaments</NavLink>
+          <NavLink to="/steam-accounts">Steam accounts</NavLink>
           <NavLink to="/bracket">Bracket</NavLink>
           <NavLink to="/match">Configure match</NavLink>
           <NavLink to="/server">CS2 server</NavLink>
@@ -147,6 +149,7 @@ function App() {
       <Route element={<OrganizerLayout />}>
         <Route index element={<Dashboard />} />
         <Route path="tournaments" element={<TournamentRoster />} />
+        <Route path="steam-accounts" element={<SteamAccounts />} />
         <Route path="bracket" element={<Bracket />} />
         <Route path="match" element={<MatchEditor />} />
         <Route path="server" element={<ServerBuilds />} />

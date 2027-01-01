@@ -244,6 +244,31 @@ h2 {
   gap: 0.625rem;
 }
 
+.match-cancel-dialog {
+  margin: auto;
+  inline-size: min(28rem, calc(100% - 2rem));
+  padding: clamp(1.25rem, 4vw, 2rem);
+  border: 1px solid #657494;
+  border-radius: 0.25rem;
+  background: #1a2540;
+  color: #f1f5ff;
+}
+
+.match-cancel-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+.match-cancel-dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: rgb(5 10 21 / 75%);
+}
+
+.match-cancel-dialog .match-actions {
+  margin-block-start: 1.25rem;
+  justify-content: flex-end;
+}
+
 .match-feedback {
   padding: 0.625rem 0.875rem;
   border-inline-start: 3px solid #ffb578;
@@ -276,10 +301,28 @@ h2 {
   font-weight: 750;
 }
 
+.roster-index > a:last-child {
+  display: inline-block;
+  margin-block-start: 1rem;
+}
+
 .roster-editor > fieldset {
   display: grid;
   min-inline-size: 0;
   gap: 1.125rem;
+}
+
+.steam-settings {
+  max-inline-size: 58rem;
+}
+
+.roster-copy {
+  margin-block-start: 1rem;
+}
+
+.locked-roster {
+  list-style: decimal inside;
+  overflow-wrap: anywhere;
 }
 
 .roster-count {
@@ -306,11 +349,16 @@ h2 {
 }
 
 .roster-actions,
+.match-account-actions,
 .match-roster-source {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 0.75rem 1rem;
+}
+
+.match-account-actions {
+  margin-block-end: 1rem;
 }
 
 .match-roster-source {
